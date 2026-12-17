@@ -1,364 +1,240 @@
-import ctypes
-import json
-import os
-import random
-import subprocess
-import sys
-import threading
-import tkinter as tk
-import unicodedata
+import ctypes, json, random, shutil, subprocess, sys, threading, time, unicodedata
 from ctypes import wintypes
 from pathlib import Path
-from tkinter import filedialog, messagebox
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog
 
-BG = "#080d1a"
-SURFACE = "#0f172a"
-PANEL = "#152036"
-PANEL_ALT = "#1d2c49"
-PANEL_HOVER = "#233558"
-BORDER = "#2b3f63"
-TEXT = "#f8fafc"
-MUTED = "#94a3b8"
-
-ACCENT_BLUE = "#38bdf8"
-ACCENT_GREEN = "#22c55e"
-ACCENT_RED = "#ef4444"
-ACCENT_PURPLE = "#a855f7"
-ACCENT_AMBER = "#f59e0b"
-ACCENT_PINK = "#ec4899"
-
-SUBJECT_PALETTE = [
-    ACCENT_BLUE,
-    ACCENT_PURPLE,
-    ACCENT_PINK,
-    ACCENT_AMBER,
-    ACCENT_GREEN,
-]
+BG, SURFACE, PANEL, PANEL_ALT, PANEL_HOVER, BORDER = "#080d1a", "#0f172a", "#152036", "#1d2c49", "#233558", "#2b3f63"
+TEXT, MUTED = "#f8fafc", "#94a3b8"
+BLUE, GREEN, RED, PURPLE, AMBER, PINK = "#38bdf8", "#22c55e", "#ef4444", "#a855f7", "#f59e0b", "#ec4899"
+PALETTE = [BLUE, PURPLE, PINK, AMBER, GREEN]
 
 DEFAULT_SUBJECTS = {
     "Chemie": {
-        "Prvky": [
-            {"q": "Na", "a": "sodík"},
-            {"q": "Au", "a": "zlato"},
-            {"q": "Fe", "a": "železo"},
-            {"q": "Cu", "a": "měď"},
-        ],
-        "Kyseliny": [
-            {"q": "HCl", "a": "kyselina chlorovodíková"},
-            {"q": "H2SO4", "a": "kyselina sírová"},
-        ],
+        "Prvky": [{"q": "Na", "a": "sodík"}, {"q": "Au", "a": "zlato"}, {"q": "Fe", "a": "železo"}, {"q": "Cu", "a": "měď"}],
+        "Kyseliny": [{"q": "HCl", "a": "kyselina chlorovodíková"}, {"q": "H2SO4", "a": "kyselina sírová"}],
     },
     "Angličtina": {
-        "Slovesa": [
-            {"q": "to postpone", "a": "odložit"},
-            {"q": "to accomplish", "a": "dokázat, splnit"},
-            {"q": "to require", "a": "vyžadovat"},
-            {"q": "to avoid", "a": "vyhnout se"},
-        ],
-        "Přídavná jména": [
-            {"q": "reliable", "a": "spolehlivý"},
-            {"q": "crucial", "a": "klíčový"},
-        ],
+        "Slovesa": [{"q": "to postpone", "a": "odložit"}, {"q": "to accomplish", "a": "dokázat, splnit"}, {"q": "to require", "a": "vyžadovat"}, {"q": "to avoid", "a": "vyhnout se"}],
+        "Přídavná jména": [{"q": "reliable", "a": "spolehlivý"}, {"q": "crucial", "a": "klíčový"}],
     },
 }
 
-INSTALL_DIR_NAME = "Karty"
-APP_SCRIPT_NAME = "karty_app.py"
-DATA_FILE_NAME = "subjects.json"
-UNINSTALL_BAT_NAME = "Odinstalovat.bat"
-HOTKEY_VK = ord("G")  # Alt + G
+APP_TITLE, FOLDER_NAME, SCRIPT_NAME = "Karty", "KARTY", "karty_app.py"
+DATA_FILE, CFG_FILE = "subjects.json", "karty_config.json"
+SRC_SCRIPT = Path(__file__).resolve()
 
 
 def _norm(s: str) -> str:
-    s = s.lower().strip()
-    s = unicodedata.normalize("NFD", s)
-    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-    return " ".join(s.split())
+    s = unicodedata.normalize("NFD", s.lower().strip())
+    return " ".join("".join(c for c in s if unicodedata.category(c) != "Mn").split())
 
 
-def _is_answer_correct(user_input: str, expected_answer: str) -> bool:
-    u = _norm(user_input)
+def _is_correct(user_in: str, expected: str) -> bool:
+    u = _norm(user_in)
     if not u:
         return False
-
     variants = []
-    for part in expected_answer.replace("/", ",").split(","):
-        cleaned = part.strip()
-        if cleaned:
-            variants.append(_norm(cleaned))
-            without_parens = " ".join(
-                w for w in cleaned.split() if not (w.startswith("(") and w.endswith(")"))
-            ).strip()
-            if without_parens:
-                variants.append(_norm(without_parens))
-
+    for part in expected.replace("/", ",").split(","):
+        p = part.strip()
+        if p:
+            variants.append(_norm(p))
+            no_par = " ".join(w for w in p.split() if not (w.startswith("(") and w.endswith(")"))).strip()
+            if no_par:
+                variants.append(_norm(no_par))
     return u in variants
 
 
-def _get_python_launcher() -> str:
-    exe = sys.executable
-    if exe.lower().endswith("python.exe"):
-        pythonw = Path(exe).with_name("pythonw.exe")
-        if pythonw.exists():
-            return str(pythonw)
-    return exe
+def _hint(ans: str) -> str:
+    primary = ans.split(",")[0].split("/")[0].strip()
+    if not primary:
+        return ""
+    masked = [w if len(w) <= 1 else w[0] + " ".join("_" for _ in w[1:]) for w in primary.split()]
+    return f"{'   '.join(masked)}  ({len(primary)} znaků)"
 
 
-def _create_desktop_shortcut(target_exe: str, script_path: Path, work_dir: Path) -> tuple[bool, str]:
-    desktop = Path(os.path.join(os.path.expanduser("~"), "Desktop"))
-    lnk_path = desktop / f"{INSTALL_DIR_NAME}.lnk"
+def _fmt_time(sec: float) -> str:
+    m, s = divmod(max(0, int(round(sec))), 60)
+    return f"{m:02d}:{s:02d}"
 
-    lnk_esc = str(lnk_path).replace("'", "''")
-    target_esc = str(target_exe).replace("'", "''")
-    args_esc = f'"{script_path}"'.replace("'", "''")
-    work_esc = str(work_dir).replace("'", "''")
 
-    ps_script = (
-        "$ErrorActionPreference = 'Stop'; "
-        "$shell = New-Object -ComObject WScript.Shell; "
-        f"$shortcut = $shell.CreateShortcut('{lnk_esc}'); "
-        f"$shortcut.TargetPath = '{target_esc}'; "
-        f"$shortcut.Arguments = '{args_esc}'; "
-        f"$shortcut.WorkingDirectory = '{work_esc}'; "
-        f"$shortcut.Description = '{INSTALL_DIR_NAME}'; "
-        "$shortcut.Save()"
+def _make_shortcut(script: Path, workdir: Path) -> bool:
+    if sys.platform != "win32":
+        return False
+    desktop = Path.home() / "Desktop"
+    if not desktop.exists():
+        od = Path.home() / "OneDrive" / "Desktop"
+        desktop = od if od.exists() else desktop
+    desktop.mkdir(parents=True, exist_ok=True)
+    lnk = desktop / f"{APP_TITLE}.lnk"
+    exe = Path(sys.executable)
+    pw = exe.with_name("pythonw.exe")
+    target = pw if pw.exists() else exe
+    q = lambda p: str(p).replace("'", "''")
+    ps = (
+        f"$ws=New-Object -ComObject WScript.Shell;$sc=$ws.CreateShortcut('{q(lnk)}');"
+        f"$sc.TargetPath='{q(target)}';$sc.Arguments='\"{q(script)}\" --run';"
+        f"$sc.WorkingDirectory='{q(workdir)}';$sc.Save()"
     )
-
-    result = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-        capture_output=True,
-        text=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    err = (result.stderr or result.stdout or "").strip()
-    return result.returncode == 0, err
-
-
-def _write_uninstaller(install_dir: Path):
-    desktop_lnk = Path(os.path.join(os.path.expanduser("~"), "Desktop")) / f"{INSTALL_DIR_NAME}.lnk"
-    bat_path = install_dir / UNINSTALL_BAT_NAME
-
-    content = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "setlocal\r\n"
-        'set "TARGET_DIR=%~dp0"\r\n'
-        f'set "DESKTOP_LNK=%USERPROFILE%\\Desktop\\{INSTALL_DIR_NAME}.lnk"\r\n'
-        "cd /d %TEMP%\r\n"
-        'if exist "%DESKTOP_LNK%" del /f /q "%DESKTOP_LNK%" >nul 2>&1\r\n'
-        "timeout /t 1 /nobreak >nul\r\n"
-        'if "%TARGET_DIR:~-1%"=="\\" set "TARGET_DIR=%TARGET_DIR:~0,-1%"\r\n'
-        'if exist "%TARGET_DIR%" rmdir /s /q "%TARGET_DIR%" >nul 2>&1\r\n'
-        "endlocal\r\n"
-    )
-    bat_path.write_text(content, encoding="utf-8")
-
-
-def _build_installed_app_code() -> str:
-    default_json = json.dumps(DEFAULT_SUBJECTS, indent=4, ensure_ascii=False)
-    return f'''import ctypes
-import json
-import random
-import sys
-import threading
-import tkinter as tk
-import unicodedata
-from ctypes import wintypes
-from pathlib import Path
-from tkinter import messagebox
-
-BG = "#080d1a"
-SURFACE = "#0f172a"
-PANEL = "#152036"
-PANEL_ALT = "#1d2c49"
-PANEL_HOVER = "#233558"
-BORDER = "#2b3f63"
-TEXT = "#f8fafc"
-MUTED = "#94a3b8"
-
-ACCENT_BLUE = "#38bdf8"
-ACCENT_GREEN = "#22c55e"
-ACCENT_RED = "#ef4444"
-ACCENT_PURPLE = "#a855f7"
-ACCENT_AMBER = "#f59e0b"
-ACCENT_PINK = "#ec4899"
-
-SUBJECT_PALETTE = [
-    ACCENT_BLUE,
-    ACCENT_PURPLE,
-    ACCENT_PINK,
-    ACCENT_AMBER,
-    ACCENT_GREEN,
-]
-
-DEFAULT_SUBJECTS = {default_json}
-
-APP_DIR = Path(__file__).resolve().parent
-DATA_FILE = APP_DIR / "{DATA_FILE_NAME}"
-HOTKEY_VK = {HOTKEY_VK}
-
-
-def _norm(s: str) -> str:
-    s = s.lower().strip()
-    s = unicodedata.normalize("NFD", s)
-    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-    return " ".join(s.split())
-
-
-def _is_answer_correct(user_input: str, expected_answer: str) -> bool:
-    u = _norm(user_input)
-    if not u:
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and lnk.exists()
+    except Exception:
         return False
 
-    variants = []
-    for part in expected_answer.replace("/", ",").split(","):
-        cleaned = part.strip()
-        if cleaned:
-            variants.append(_norm(cleaned))
-            without_parens = " ".join(
-                w for w in cleaned.split() if not (w.startswith("(") and w.endswith(")"))
-            ).strip()
-            if without_parens:
-                variants.append(_norm(without_parens))
 
-    return u in variants
+def _setup_folder() -> bool:
+    chosen = filedialog.askdirectory(title="Vyber umístění pro složku KARTY", initialdir=str(Path.home() / "Documents"))
+    if not chosen:
+        return False
+    base = Path(chosen).expanduser().resolve()
+    app_dir = base if base.name.upper() == FOLDER_NAME else base / FOLDER_NAME
+    app_dir.mkdir(parents=True, exist_ok=True)
+
+    installed = app_dir / SCRIPT_NAME
+    if SRC_SCRIPT != installed:
+        shutil.copy2(SRC_SCRIPT, installed)
+
+    data_path = app_dir / DATA_FILE
+    if not data_path.exists():
+        data_path.write_text(json.dumps(DEFAULT_SUBJECTS, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    shortcut = _make_shortcut(installed, app_dir) if messagebox.askyesno(APP_TITLE, "Vytvořit zástupce na ploše?") else False
+    (app_dir / CFG_FILE).write_text(
+        json.dumps({"app_dir": str(app_dir), "app_script": str(installed), "data_file": str(data_path), "desktop_shortcut": shortcut}, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    messagebox.showinfo(APP_TITLE, f"Uloženo do:\n{app_dir}\n\nSpusť přes zástupce na ploše.")
+    return True
 
 
-class ActiveAppHotkeyListener:
-    """Globální Alt+G aktivní jen dokud běží aplikace; přepíná okno popředí / pozadí."""
+def _resolve_data() -> Path:
+    here = Path(__file__).resolve().parent
+    cfg = here / CFG_FILE
+    if cfg.exists():
+        try:
+            d = json.loads(cfg.read_text(encoding="utf-8")).get("data_file")
+            if isinstance(d, str) and d.strip():
+                p = Path(d).expanduser().resolve()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                return p
+        except Exception:
+            pass
+    return here / DATA_FILE
 
-    MOD_ALT = 0x0001
-    MOD_NOREPEAT = 0x4000
-    WM_HOTKEY = 0x0312
-    WM_QUIT = 0x0012
-    HOTKEY_ID = 1
 
-    def __init__(self, on_hotkey_callback):
-        self._on_hotkey_callback = on_hotkey_callback
-        self._thread_id = None
-        self._thread = None
-        self._stop_event = threading.Event()
+class AltGHook:
+    MOD_ALT, MOD_NOREPEAT, WM_HOTKEY, WM_QUIT = 0x0001, 0x4000, 0x0312, 0x0012
+
+    def __init__(self, cb):
+        self.cb, self.tid, self.thread, self.stop_ev = cb, None, None, threading.Event()
 
     def start(self):
-        if sys.platform != "win32" or self._thread is not None:
-            return
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        if sys.platform == "win32" and not self.thread:
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
 
     def stop(self):
-        self._stop_event.set()
-        if sys.platform == "win32" and self._thread_id:
+        self.stop_ev.set()
+        if sys.platform == "win32" and self.tid:
             try:
-                ctypes.windll.user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+                ctypes.windll.user32.PostThreadMessageW(self.tid, self.WM_QUIT, 0, 0)
             except Exception:
                 pass
-        if self._thread is not None:
-            self._thread.join(timeout=0.5)
-            self._thread = None
+        if self.thread:
+            self.thread.join(timeout=0.5)
+            self.thread = None
 
-    def _run(self):
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        self._thread_id = kernel32.GetCurrentThreadId()
-
-        registered = user32.RegisterHotKey(None, self.HOTKEY_ID, self.MOD_ALT | self.MOD_NOREPEAT, HOTKEY_VK)
-        if not registered:
-            registered = user32.RegisterHotKey(None, self.HOTKEY_ID, self.MOD_ALT, HOTKEY_VK)
-        if not registered:
+    def _loop(self):
+        u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+        self.tid = k32.GetCurrentThreadId()
+        vk = ord("G")
+        if not (u32.RegisterHotKey(None, 1, self.MOD_ALT | self.MOD_NOREPEAT, vk) or u32.RegisterHotKey(None, 1, self.MOD_ALT, vk)):
             return
-
         msg = wintypes.MSG()
         try:
-            while not self._stop_event.is_set():
-                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                if ret == 0 or ret == -1:
-                    break
-                if msg.message == self.WM_HOTKEY and msg.wParam == self.HOTKEY_ID:
-                    self._on_hotkey_callback()
+            while not self.stop_ev.is_set() and u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == self.WM_HOTKEY and msg.wParam == 1:
+                    self.cb()
         finally:
-            user32.UnregisterHotKey(None, self.HOTKEY_ID)
+            u32.UnregisterHotKey(None, 1)
 
 
 class FlashcardsApp:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title("{INSTALL_DIR_NAME}")
-        self.root.geometry("760x580")
-        self.root.minsize(620, 470)
+    def __init__(self, root: tk.Tk, data_file: Path):
+        self.root, self.data_file = root, data_file
+        self.root.title(APP_TITLE)
+        self.root.geometry("800x650")
+        self.root.minsize(640, 520)
         self.root.configure(bg=BG)
 
-        self.always_on_top = False
-        self.root.attributes("-topmost", False)
-        self.topmost_btn = None
-        self._in_foreground = True
+        self.always_on_top = self.reverse_dir = self.ordered = False
+        self.topmost_btn = self.dir_btn = self.order_btn = self.timer_lbl = self.hint_btn = None
+        self.round_start = None
+        self.elapsed = 0.0
+        self._timer_job = None
+        self.hint_used = False
 
-        self._hotkey_listener = ActiveAppHotkeyListener(self._trigger_hotkey_from_thread)
-        self._hotkey_listener.start()
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.subjects = self._load_data()
+        self.colors = {n: PALETTE[i % len(PALETTE)] for i, n in enumerate(self.subjects)}
+        self.subj = self.deck = self.mode = self.card = None
+        self.queue, self.wrong_cards, self.opt_btns = [], [], []
+        self.answered = self.finished = False
+        self.good = self.bad = self.total_round = 0
 
-        self.subjects = self._load_subjects()
-        self.subject_colors = {{}}
-        self._ensure_colors()
+        self.main = tk.Frame(self.root, bg=BG, padx=24, pady=18)
+        self.main.pack(fill="both", expand=True)
 
-        self.current_subject = None
-        self.current_deck = None
-        self.current_mode = None
-        self.current_card = None
-        self.draw_queue = []
-        self.answered_current = False
-        self.option_buttons = []
+        for k, fn in [("1", lambda _e: self._opt_key(0)), ("2", lambda _e: self._opt_key(1)), ("3", lambda _e: self._opt_key(2)),
+                      ("<Return>", self._on_return), ("<space>", self._on_next), ("n", self._on_next), ("N", self._on_next),
+                      ("h", self._on_hint), ("H", self._on_hint), ("<Escape>", self._on_esc)]:
+            self.root.bind(k, fn)
 
-        self.card_box = None
-        self.card_top_bar = None
-        self.badge_lbl = None
-        self.progress_lbl = None
-        self.word_lbl = None
-        self.sub_lbl = None
-        self.options_frame = None
-        self.test_input_frame = None
-        self.answer_entry = None
-        self.next_btn_wrap = None
+        self._hook = AltGHook(lambda: self.root.after(0, self._toggle_fg_bg))
+        self._hook.start()
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.show_subjects()
 
-        self.main_container = tk.Frame(self.root, bg=BG, padx=24, pady=18)
-        self.main_container.pack(fill="both", expand=True)
+    # --- data & window ---
+    def _load_data(self):
+        if self.data_file.exists():
+            try:
+                d = json.loads(self.data_file.read_text(encoding="utf-8"))
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                messagebox.showwarning("Data", f"Nelze načíst {self.data_file.name}, použijí se výchozí.", parent=self.root)
+        init = json.loads(json.dumps(DEFAULT_SUBJECTS))
+        self._save_data(init)
+        return init
 
-        self.root.bind("1", lambda _e: self._on_hotkey(0))
-        self.root.bind("2", lambda _e: self._on_hotkey(1))
-        self.root.bind("3", lambda _e: self._on_hotkey(2))
-        self.root.bind("<Return>", self._handle_return_key)
+    def _save_data(self, d=None):
+        self.data_file.parent.mkdir(parents=True, exist_ok=True)
+        self.data_file.write_text(json.dumps(self.subjects if d is None else d, indent=2, ensure_ascii=False), encoding="utf-8")
 
-        self.show_subjects_screen()
+    def _color(self, s: str) -> str:
+        if s not in self.colors:
+            self.colors[s] = PALETTE[len(self.colors) % len(PALETTE)]
+        return self.colors[s]
 
-    def _trigger_hotkey_from_thread(self):
-        try:
-            self.root.after(0, self.toggle_foreground_background)
-        except Exception:
-            pass
-
-    def _get_hwnd(self):
-        try:
-            self.root.update_idletasks()
-            hwnd = self.root.winfo_id()
-            if sys.platform == "win32" and hwnd:
-                return ctypes.windll.user32.GetAncestor(hwnd, 2) or hwnd
-        except Exception:
-            pass
-        return None
-
-    def _is_window_active_foreground(self) -> bool:
+    def _hwnd(self):
         if sys.platform != "win32":
-            return self._in_foreground
-        try:
-            if self.root.state() == "iconic" or not self.root.winfo_viewable():
-                return False
-            fg = ctypes.windll.user32.GetForegroundWindow()
-            hwnd = self._get_hwnd()
-            return bool(fg and hwnd and fg == hwnd)
-        except Exception:
-            return self._in_foreground
+            return None
+        self.root.update_idletasks()
+        h = self.root.winfo_id()
+        return (ctypes.windll.user32.GetAncestor(h, 2) or h) if h else None
 
-    def bring_to_foreground(self):
-        try:
+    def _toggle_fg_bg(self):
+        if sys.platform != "win32":
+            return
+        u32, h = ctypes.windll.user32, self._hwnd()
+        if not h:
+            return
+        if self.root.state() != "iconic" and self.root.winfo_viewable() and u32.GetForegroundWindow() == h:
+            if not self.always_on_top:
+                self.root.attributes("-topmost", False)
+            u32.ShowWindow(h, 6)
+        else:
             if self.root.state() == "iconic":
                 self.root.deiconify()
             self.root.lift()
@@ -366,1310 +242,838 @@ class FlashcardsApp:
             self.root.focus_force()
             if not self.always_on_top:
                 self.root.after(150, lambda: self.root.attributes("-topmost", False))
-            if sys.platform == "win32":
-                hwnd = self._get_hwnd()
-                if hwnd:
-                    user32 = ctypes.windll.user32
-                    SW_RESTORE = 9
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                    user32.SetForegroundWindow(hwnd)
-            self._in_foreground = True
-        except Exception:
-            pass
+            u32.ShowWindow(h, 9)
+            u32.SetForegroundWindow(h)
 
-    def send_to_background(self):
-        try:
-            if not self.always_on_top:
-                self.root.attributes("-topmost", False)
-            if sys.platform == "win32":
-                hwnd = self._get_hwnd()
-                if hwnd:
-                    SW_MINIMIZE = 6
-                    ctypes.windll.user32.ShowWindow(hwnd, SW_MINIMIZE)
-            else:
-                self.root.iconify()
-            self._in_foreground = False
-        except Exception:
-            pass
-
-    def toggle_foreground_background(self):
-        if self._is_window_active_foreground():
-            self.send_to_background()
-        else:
-            self.bring_to_foreground()
-
-    def _on_close(self):
-        self._hotkey_listener.stop()
+    def _close(self):
+        self._stop_timer()
+        self._hook.stop()
         self.root.destroy()
 
-    def toggle_topmost(self):
-        self.always_on_top = not self.always_on_top
-        self.root.attributes("-topmost", self.always_on_top)
-        self._sync_topmost_btn()
+    # --- ui helpers ---
+    def _clear(self):
+        self._stop_timer()
+        self.topmost_btn = self.dir_btn = self.order_btn = self.timer_lbl = self.hint_btn = None
+        self.good_lbl = self.bad_lbl = self.acc_lbl = self.summary_fr = None
+        self.card_box = self.card_top = self.badge_lbl = self.prog_lbl = self.word_lbl = self.sub_lbl = None
+        self.opts_fr = self.input_fr = self.ans_entry = self.next_wrap = None
+        self.opt_btns = []
+        for w in self.main.winfo_children():
+            w.destroy()
 
-    def _sync_topmost_btn(self):
-        if self.topmost_btn is not None:
-            if self.always_on_top:
-                self.topmost_btn.config(
-                    text="Navrch: ZAP",
-                    bg="#0e2942",
-                    fg=ACCENT_BLUE,
-                    activebackground="#153b5e",
-                    activeforeground=TEXT,
-                )
-                self._add_hover(self.topmost_btn, "#0e2942", "#153b5e")
-            else:
-                self.topmost_btn.config(
-                    text="Navrch: VYP",
-                    bg=PANEL_ALT,
-                    fg=MUTED,
-                    activebackground=PANEL_HOVER,
-                    activeforeground=TEXT,
-                )
-                self._add_hover(self.topmost_btn, PANEL_ALT, PANEL_HOVER)
+    def _hover(self, w, bg, hbg):
+        w.bind("<Enter>", lambda _e: w.config(bg=hbg) if str(w.cget("state")) != "disabled" else None)
+        w.bind("<Leave>", lambda _e: w.config(bg=bg) if str(w.cget("state")) != "disabled" else None)
 
-    def _make_topmost_btn(self, parent):
-        btn = tk.Button(
-            parent,
-            text="",
-            command=self.toggle_topmost,
-            relief="flat",
-            bd=0,
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=5,
-            cursor="hand2",
-            takefocus=0,
-        )
-        self.topmost_btn = btn
-        self._sync_topmost_btn()
-        return btn
-
-    def _default_copy(self):
-        return {{
-            subj: {{deck: [dict(card) for card in cards] for deck, cards in decks.items()}}
-            for subj, decks in DEFAULT_SUBJECTS.items()
-        }}
-
-    def _load_subjects(self):
-        if DATA_FILE.exists():
-            try:
-                data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-            except (OSError, json.JSONDecodeError):
-                messagebox.showwarning(
-                    "Načtení dat",
-                    f"Soubor {{DATA_FILE.name}} se nepodařilo načíst. Použijí se výchozí data.",
-                )
-
-        initial = self._default_copy()
-        self._save_subjects(initial)
-        return initial
-
-    def _save_subjects(self, data=None):
-        target = self.subjects if data is None else data
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        DATA_FILE.write_text(
-            json.dumps(target, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-    def _ensure_colors(self):
-        for idx, name in enumerate(self.subjects.keys()):
-            if name not in self.subject_colors:
-                self.subject_colors[name] = SUBJECT_PALETTE[idx % len(SUBJECT_PALETTE)]
-
-    def _get_subject_color(self, name: str) -> str:
-        self._ensure_colors()
-        return self.subject_colors.get(name, ACCENT_BLUE)
-
-    def _add_hover(self, widget: tk.Widget, normal_bg: str, hover_bg: str):
-        widget.bind("<Enter>", lambda _e: widget.config(bg=hover_bg) if str(widget.cget("state")) != "disabled" else None)
-        widget.bind("<Leave>", lambda _e: widget.config(bg=normal_bg) if str(widget.cget("state")) != "disabled" else None)
-
-    def _clear_screen(self):
-        self.topmost_btn = None
-        self.card_box = None
-        self.card_top_bar = None
-        self.badge_lbl = None
-        self.progress_lbl = None
-        self.word_lbl = None
-        self.sub_lbl = None
-        self.options_frame = None
-        self.test_input_frame = None
-        self.answer_entry = None
-        self.next_btn_wrap = None
-        self.option_buttons = []
-        for widget in self.main_container.winfo_children():
-            widget.destroy()
-
-    def _make_btn(self, parent, text, cmd, bg=PANEL, fg=TEXT, hover_bg=None, font_size=11, padx=16, pady=10, highlight=None):
-        wrap = tk.Frame(parent, bg=highlight or BORDER, padx=1 if highlight else 0, pady=1 if highlight else 0)
-        actual_hover = hover_bg or (PANEL_HOVER if bg == PANEL else bg)
-        btn = tk.Button(
-            wrap,
-            text=text,
-            command=cmd,
-            bg=bg,
-            fg=fg,
-            activebackground=actual_hover,
-            activeforeground=fg,
-            relief="flat",
-            bd=0,
-            font=("Segoe UI", font_size, "bold"),
-            padx=padx,
-            pady=pady,
-            cursor="hand2",
-            takefocus=0,
-        )
-        btn.pack(fill="both", expand=True)
-        self._add_hover(btn, bg, actual_hover)
-        wrap.button = btn
+    def _btn(self, parent, text, cmd, bg=PANEL, fg=TEXT, hbg=None, sz=10, px=14, py=8, border=None):
+        hbg = hbg or (PANEL_HOVER if bg == PANEL else bg)
+        wrap = tk.Frame(parent, bg=border or BORDER, padx=1 if border else 0, pady=1 if border else 0)
+        b = tk.Button(wrap, text=text, command=cmd, bg=bg, fg=fg, activebackground=hbg, activeforeground=fg,
+                      relief="flat", bd=0, font=("Segoe UI", sz, "bold"), padx=px, pady=py, cursor="hand2", takefocus=0)
+        b.pack(fill="both", expand=True)
+        self._hover(b, bg, hbg)
+        wrap.button = b
         return wrap
 
-    def _make_stat_pill(self, parent, text: str, accent: str = ACCENT_BLUE):
-        pill = tk.Frame(parent, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=4)
-        dot = tk.Frame(pill, bg=accent, width=7, height=7)
-        dot.pack(side="left", padx=(0, 7))
-        tk.Label(pill, text=text, bg=SURFACE, fg=TEXT, font=("Segoe UI", 9, "bold")).pack(side="left")
-        return pill
+    def _mini_btn(self, parent, text, cmd, fg=TEXT, hbg=PANEL_HOVER, px=9, py=5):
+        b = tk.Button(parent, text=text, command=cmd, bg=PANEL_ALT, fg=fg, activebackground=hbg, activeforeground=TEXT,
+                      relief="flat", bd=0, font=("Segoe UI", 9, "bold"), padx=px, pady=py, cursor="hand2", takefocus=0)
+        self._hover(b, PANEL_ALT, hbg)
+        return b
 
-    def _add_placeholder(self, entry: tk.Entry, placeholder: str):
-        entry.placeholder = placeholder
-        entry.has_placeholder = True
+    def _pill(self, parent, text, accent=BLUE):
+        p = tk.Frame(parent, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=4)
+        tk.Frame(p, bg=accent, width=7, height=7).pack(side="left", padx=(0, 7))
+        tk.Label(p, text=text, bg=SURFACE, fg=TEXT, font=("Segoe UI", 9, "bold")).pack(side="left")
+        return p
+
+    def _topmost_btn(self, parent):
+        b = tk.Button(parent, text="", command=self._toggle_topmost, relief="flat", bd=0, font=("Segoe UI", 9, "bold"), padx=10, pady=5, cursor="hand2", takefocus=0)
+        self.topmost_btn = b
+        self._sync_topmost()
+        return b
+
+    def _toggle_topmost(self):
+        self.always_on_top = not self.always_on_top
+        self.root.attributes("-topmost", self.always_on_top)
+        self._sync_topmost()
+
+    def _sync_topmost(self):
+        if self.topmost_btn:
+            on = self.always_on_top
+            self.topmost_btn.config(text="Navrch: ZAP" if on else "Navrch: VYP", bg="#0e2942" if on else PANEL_ALT, fg=BLUE if on else MUTED)
+            self._hover(self.topmost_btn, "#0e2942" if on else PANEL_ALT, "#153b5e" if on else PANEL_HOVER)
+
+    def _ph(self, entry: tk.Entry, text: str):
+        entry.ph, entry.is_ph = text, True
         entry.delete(0, "end")
-        entry.insert(0, placeholder)
+        entry.insert(0, text)
         entry.config(fg=MUTED)
 
-        def clear_placeholder(_e=None):
-            if str(entry.cget("state")) == "disabled":
-                return
-            if entry.has_placeholder:
+        def on_in(_e=None):
+            if str(entry.cget("state")) != "disabled" and entry.is_ph:
                 entry.delete(0, "end")
                 entry.config(fg=TEXT)
-                entry.has_placeholder = False
+                entry.is_ph = False
 
-        def restore_placeholder(_e=None):
-            if str(entry.cget("state")) == "disabled":
-                return
-            if not entry.get().strip():
+        def on_out(_e=None):
+            if str(entry.cget("state")) != "disabled" and not entry.get().strip():
                 entry.delete(0, "end")
-                entry.insert(0, placeholder)
+                entry.insert(0, entry.ph)
                 entry.config(fg=MUTED)
-                entry.has_placeholder = True
+                entry.is_ph = True
 
-        entry.bind("<FocusIn>", clear_placeholder)
-        entry.bind("<Button-1>", clear_placeholder)
-        entry.bind("<FocusOut>", restore_placeholder)
+        entry.bind("<FocusIn>", on_in)
+        entry.bind("<Button-1>", on_in)
+        entry.bind("<FocusOut>", on_out)
 
-    def _set_entry_text(self, entry: tk.Entry, text: str):
+    def _set_ph_val(self, entry: tk.Entry, val: str):
         entry.delete(0, "end")
-        if text:
-            entry.insert(0, text)
+        if val:
+            entry.insert(0, val)
             entry.config(fg=TEXT)
-            entry.has_placeholder = False
+            entry.is_ph = False
         else:
-            placeholder = getattr(entry, "placeholder", "")
-            if placeholder:
-                entry.insert(0, placeholder)
-                entry.config(fg=MUTED)
-                entry.has_placeholder = True
+            entry.insert(0, entry.ph)
+            entry.config(fg=MUTED)
+            entry.is_ph = True
 
-    def _get_val(self, entry: tk.Entry) -> str:
-        return "" if getattr(entry, "has_placeholder", False) else entry.get().strip()
+    def _val(self, entry: tk.Entry) -> str:
+        return "" if getattr(entry, "is_ph", False) else entry.get().strip()
 
-    def _is_typing_in_any_entry(self) -> bool:
+    def _typing(self) -> bool:
         return isinstance(self.root.focus_get(), tk.Entry)
 
-    def _on_hotkey(self, idx: int):
-        if (
-            self.current_deck
-            and self.current_mode == "quiz"
-            and not self._is_typing_in_any_entry()
-            and not self.answered_current
-        ):
-            if idx < len(self.option_buttons):
-                self.option_buttons[idx].button.invoke()
+    # --- shortcuts & timer ---
+    def _opt_key(self, i):
+        if self.deck and self.mode == "quiz" and not self.finished and not self._typing() and not self.answered and i < len(self.opt_btns):
+            self.opt_btns[i].button.invoke()
 
-    def _handle_return_key(self, _event=None):
-        if not self.current_deck or not self.current_card:
+    def _on_return(self, _e=None):
+        if not self.deck or self.finished or not self.card:
+            return "break"
+        if self.mode == "test":
+            self._next() if self.answered else self._check_test()
+        elif self.mode == "quiz" and self.answered:
+            self._next()
+        return "break"
+
+    def _on_next(self, _e=None):
+        if not self._typing() and self.deck and self.card and self.answered and not self.finished:
+            self._next()
             return "break"
 
-        if self.current_mode == "test":
-            if not self.answered_current:
-                self.check_test_answer()
-            else:
-                self.next_card()
+    def _on_hint(self, _e=None):
+        if not self._typing() and self.deck and self.mode == "test" and self.card and not self.answered:
+            self._show_hint()
             return "break"
 
-        if self.current_mode == "quiz":
-            if self.answered_current:
-                self.next_card()
-            return "break"
+    def _on_esc(self, _e=None):
+        if self.deck and self.mode:
+            self.show_modes(self.subj, self.deck)
+        elif self.deck and self.subj:
+            self.show_decks(self.subj)
+        elif self.subj:
+            self.show_subjects()
+        return "break"
 
-        return None
+    def _start_timer(self, reset=False):
+        self._stop_timer()
+        if reset:
+            self.elapsed = 0.0
+        self.round_start = time.monotonic() - self.elapsed
+        self._tick()
 
-    def _refill_queue(self, cards: list):
-        self.draw_queue = list(cards)
-        random.shuffle(self.draw_queue)
-        if len(self.draw_queue) > 1 and self.draw_queue[-1] is self.current_card:
-            self.draw_queue[-1], self.draw_queue[0] = self.draw_queue[0], self.draw_queue[-1]
+    def _pause_timer(self):
+        if self.round_start is not None:
+            self.elapsed = time.monotonic() - self.round_start
+            self.round_start = None
+        self._stop_timer()
+        self._upd_timer()
 
-    def show_subjects_screen(self):
-        self.current_subject = None
-        self.current_deck = None
-        self.current_mode = None
-        self.current_card = None
-        self.draw_queue = []
-        self._ensure_colors()
-        self._clear_screen()
+    def _stop_timer(self):
+        if self._timer_job:
+            try:
+                self.root.after_cancel(self._timer_job)
+            except Exception:
+                pass
+            self._timer_job = None
 
-        total_subjects = len(self.subjects)
-        total_decks = sum(len(decks) for decks in self.subjects.values())
-        total_cards = sum(
-            len(cards)
-            for decks in self.subjects.values()
-            for cards in decks.values()
-        )
+    def _upd_timer(self):
+        cur = (time.monotonic() - self.round_start) if self.round_start is not None else self.elapsed
+        if self.timer_lbl:
+            self.timer_lbl.config(text=f"Čas: {_fmt_time(cur)}")
 
-        header = tk.Frame(self.main_container, bg=BG)
-        header.pack(fill="x", pady=(0, 16))
+    def _tick(self):
+        self._upd_timer()
+        if not self.finished and self.deck and self.mode:
+            self._timer_job = self.root.after(1000, self._tick)
 
-        left_head = tk.Frame(header, bg=BG)
-        left_head.pack(side="left", fill="x", expand=True)
+    # --- screens ---
+    def show_subjects(self):
+        self.subj = self.deck = self.mode = self.card = None
+        self._clear()
 
-        tk.Label(
-            left_head,
-            text="Předměty",
-            bg=BG,
-            fg=TEXT,
-            font=("Segoe UI", 25, "bold"),
-        ).pack(anchor="w")
+        head = tk.Frame(self.main, bg=BG)
+        head.pack(fill="x", pady=(0, 16))
+        lh = tk.Frame(head, bg=BG)
+        lh.pack(side="left", fill="x", expand=True)
+        tk.Label(lh, text="Předměty", bg=BG, fg=TEXT, font=("Segoe UI", 25, "bold")).pack(anchor="w")
+        tk.Label(lh, text="Alt+G přepne popředí / pozadí • Esc zpět.", bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 0))
 
-        tk.Label(
-            left_head,
-            text="Alt+G přepne popředí / pozadí • Vyber předmět.",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 10),
-        ).pack(anchor="w", pady=(2, 0))
+        rh = tk.Frame(head, bg=BG)
+        rh.pack(side="right", anchor="n")
+        tc = tk.Frame(rh, bg=BG)
+        tc.pack(anchor="e", pady=(0, 6))
+        self._mini_btn(tc, "Obnovit výchozí", self._restore_defaults, AMBER).pack(side="left", padx=(0, 6))
+        self._mini_btn(tc, "Smazat vše", self._wipe_all, RED, "#3b1620").pack(side="left", padx=(0, 6))
+        self._topmost_btn(tc).pack(side="left")
+        self._pill(rh, f"{len(self.subjects)} předmětů", BLUE).pack(anchor="e")
 
-        right_head = tk.Frame(header, bg=BG)
-        right_head.pack(side="right", anchor="n")
-
-        self._make_topmost_btn(right_head).pack(anchor="e", pady=(0, 6))
-
-        stats_row = tk.Frame(right_head, bg=BG)
-        stats_row.pack(anchor="e")
-        self._make_stat_pill(stats_row, f"{{total_subjects}} předmětů", ACCENT_BLUE).pack(side="left", padx=(0, 6))
-        self._make_stat_pill(stats_row, f"{{total_decks}} balíčků", ACCENT_PURPLE).pack(side="left", padx=(0, 6))
-        self._make_stat_pill(stats_row, f"{{total_cards}} karet", ACCENT_GREEN).pack(side="left")
-
-        grid = tk.Frame(self.main_container, bg=BG)
+        grid = tk.Frame(self.main, bg=BG)
         grid.pack(fill="both", expand=True)
+        add_box = tk.Frame(self.main, bg=PANEL, highlightbackground=BLUE, highlightthickness=1, padx=14, pady=12)
 
-        items = list(self.subjects.keys()) + ["__ADD_SUBJECT__"]
-        for idx, name in enumerate(items):
-            row = idx // 2
-            col = idx % 2
-            grid.columnconfigure(col, weight=1, uniform="subj")
+        for idx, name in enumerate(list(self.subjects) + ["__ADD__"]):
+            grid.columnconfigure(idx % 2, weight=1, uniform="s")
+            if name == "__ADD__":
+                w = tk.Frame(grid, bg=BLUE, padx=1, pady=1)
+                b = tk.Button(w, text="+  Přidat nový předmět", command=lambda: self._inline_add(add_box, "Např. Dějepis, Fyzika...", self._add_subj),
+                              bg="#0e2942", fg=BLUE, activebackground="#153b5e", activeforeground=TEXT, relief="flat", bd=0, font=("Segoe UI", 13, "bold"), pady=22, cursor="hand2", takefocus=0)
+                b.pack(fill="both", expand=True)
+                self._hover(b, "#0e2942", "#153b5e")
+                w.grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=8, pady=8)
+                continue
 
-            if name == "__ADD_SUBJECT__":
-                add_wrap = tk.Frame(grid, bg=ACCENT_BLUE, padx=1, pady=1)
-                add_btn = tk.Button(
-                    add_wrap,
-                    text="+  Přidat nový předmět",
-                    command=lambda: self._open_inline_creator(add_box, "Např. Dějepis, Fyzika...", self._create_subject),
-                    bg="#0e2942",
-                    fg=ACCENT_BLUE,
-                    activebackground="#153b5e",
-                    activeforeground=TEXT,
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 13, "bold"),
-                    pady=22,
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                add_btn.pack(fill="both", expand=True)
-                self._add_hover(add_btn, "#0e2942", "#153b5e")
-                tile = add_wrap
+            col = self._color(name)
+            c = tk.Frame(grid, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+            tk.Frame(c, bg=col, height=4).pack(fill="x")
+            body = tk.Frame(c, bg=PANEL, padx=16, pady=12)
+            body.pack(fill="both", expand=True)
+            ob = tk.Button(body, text=name, command=lambda s=name: self.show_decks(s), bg=PANEL, fg=TEXT, activebackground=PANEL_HOVER, activeforeground=TEXT, relief="flat", bd=0, font=("Segoe UI", 15, "bold"), anchor="w", cursor="hand2", takefocus=0)
+            ob.pack(fill="x")
+            self._hover(ob, PANEL, PANEL_HOVER)
+            tk.Label(body, text=f"{len(self.subjects[name])} balíčků", bg=PANEL, fg=MUTED, font=("Segoe UI", 10), anchor="w").pack(fill="x", pady=(4, 10))
+            foot = tk.Frame(body, bg=PANEL)
+            foot.pack(fill="x", side="bottom")
+            self._mini_btn(foot, "Otevřít →", lambda s=name: self.show_decks(s), col, px=12, py=6).pack(side="left")
+            self._mini_btn(foot, "Přejmenovat", lambda s=name: self._ren_subj(s), AMBER, py=6).pack(side="left", padx=(6, 0))
+            self._mini_btn(foot, "Smazat", lambda s=name: self._del_subj(s), RED, "#3b1620", px=10, py=6).pack(side="right")
+            c.grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=8, pady=8)
+
+    def _restore_defaults(self):
+        if not messagebox.askyesno("Obnovit", "Doplnit chybějící výchozí předměty a balíčky?", parent=self.root):
+            return
+        for s, decks in DEFAULT_SUBJECTS.items():
+            if s not in self.subjects:
+                self.subjects[s] = json.loads(json.dumps(decks))
             else:
-                color = self._get_subject_color(name)
-                decks = self.subjects[name]
-                deck_count = len(decks)
-                card_count = sum(len(c) for c in decks.values())
+                for d, cards in decks.items():
+                    self.subjects[s].setdefault(d, json.loads(json.dumps(cards)))
+        self._save_data()
+        self.show_subjects()
 
-                card = tk.Frame(grid, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-                tk.Frame(card, bg=color, height=4).pack(fill="x")
-
-                body = tk.Frame(card, bg=PANEL, padx=16, pady=12)
-                body.pack(fill="both", expand=True)
-
-                open_btn = tk.Button(
-                    body,
-                    text=name,
-                    command=lambda s=name: self.show_decks_screen(s),
-                    bg=PANEL,
-                    fg=TEXT,
-                    activebackground=PANEL_HOVER,
-                    activeforeground=TEXT,
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 15, "bold"),
-                    anchor="w",
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                open_btn.pack(fill="x")
-                self._add_hover(open_btn, PANEL, PANEL_HOVER)
-
-                meta_lbl = tk.Label(
-                    body,
-                    text=f"{{deck_count}} balíčků  •  {{card_count}} karet",
-                    bg=PANEL,
-                    fg=MUTED,
-                    font=("Segoe UI", 10),
-                    anchor="w",
-                )
-                meta_lbl.pack(fill="x", pady=(4, 10))
-
-                foot = tk.Frame(body, bg=PANEL)
-                foot.pack(fill="x", side="bottom")
-
-                enter_btn = tk.Button(
-                    foot,
-                    text="Otevřít →",
-                    command=lambda s=name: self.show_decks_screen(s),
-                    bg=PANEL_ALT,
-                    fg=color,
-                    activebackground=PANEL_HOVER,
-                    activeforeground=TEXT,
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 9, "bold"),
-                    padx=12,
-                    pady=6,
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                enter_btn.pack(side="left")
-                self._add_hover(enter_btn, PANEL_ALT, PANEL_HOVER)
-
-                del_btn = tk.Button(
-                    foot,
-                    text="Smazat",
-                    command=lambda s=name: self._delete_subject(s),
-                    bg=PANEL_ALT,
-                    fg=ACCENT_RED,
-                    activebackground="#3b1620",
-                    activeforeground="#fecaca",
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 9, "bold"),
-                    padx=10,
-                    pady=6,
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                del_btn.pack(side="right")
-                self._add_hover(del_btn, PANEL_ALT, "#3b1620")
-
-                tile = card
-
-            tile.grid(row=row, column=col, sticky="nsew", padx=8, pady=8)
-
-        add_box = tk.Frame(
-            self.main_container,
-            bg=PANEL,
-            highlightbackground=ACCENT_BLUE,
-            highlightthickness=1,
-            padx=14,
-            pady=12,
-        )
-        add_box.pack(fill="x", padx=8, pady=(12, 0))
-        add_box.pack_forget()
-
-    def _delete_subject(self, name: str):
-        if name not in self.subjects:
+    def _wipe_all(self):
+        if not messagebox.askyesno("Smazat vše", "Smazat VŠECHNY předměty, balíčky a karty?", parent=self.root):
             return
-        ok = messagebox.askyesno(
-            "Smazat předmět",
-            f"Opravdu chceš smazat předmět '{{name}}' včetně všech jeho balíčků a karet?",
-            parent=self.root,
-        )
-        if not ok:
-            return
-        del self.subjects[name]
-        self.subject_colors.pop(name, None)
-        self._save_subjects()
-        self.show_subjects_screen()
+        self.subjects, self.colors = {}, {}
+        self._save_data()
+        self.show_subjects()
 
-    def _open_inline_creator(self, container: tk.Frame, placeholder: str, on_submit):
-        for child in container.winfo_children():
-            child.destroy()
-        container.pack(fill="x", padx=8, pady=(12, 0))
-
-        entry = tk.Entry(
-            container,
-            bg=BG,
-            fg=TEXT,
-            insertbackground=TEXT,
-            relief="flat",
-            font=("Segoe UI", 11),
-        )
-        entry.pack(side="left", expand=True, fill="x", ipady=8, padx=(0, 10))
-        self._add_placeholder(entry, placeholder)
-
-        def submit(_e=None):
-            val = self._get_val(entry)
-            if not val:
-                return "break"
-            on_submit(val)
+    def _inline_add(self, box: tk.Frame, ph: str, fn):
+        for ch in box.winfo_children():
+            ch.destroy()
+        box.pack(fill="x", padx=8, pady=(12, 0))
+        e = tk.Entry(box, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Segoe UI", 11))
+        e.pack(side="left", expand=True, fill="x", ipady=8, padx=(0, 10))
+        self._ph(e, ph)
+        def go(_ev=None):
+            v = self._val(e)
+            if v:
+                fn(v)
             return "break"
+        self._btn(box, "Přidat", go, GREEN, "#052e16", "#34d399", 10, 14, 7).pack(side="left", padx=(0, 6))
+        self._btn(box, "Zrušit", box.pack_forget, SURFACE, MUTED, PANEL_ALT, 10, 12, 7).pack(side="left")
+        e.focus_set()
+        e.bind("<Return>", go)
 
-        self._make_btn(
-            container,
-            "Přidat",
-            submit,
-            bg=ACCENT_GREEN,
-            fg="#052e16",
-            hover_bg="#34d399",
-            font_size=10,
-            padx=14,
-            pady=7,
-        ).pack(side="left", padx=(0, 6))
+    def _add_subj(self, name: str):
+        self.subjects.setdefault(name, {})
+        self._save_data()
+        self.show_decks(name)
 
-        self._make_btn(
-            container,
-            "Zrušit",
-            container.pack_forget,
-            bg=SURFACE,
-            fg=MUTED,
-            hover_bg=PANEL_ALT,
-            font_size=10,
-            padx=12,
-            pady=7,
-        ).pack(side="left")
+    def _ren_subj(self, old: str):
+        new = simpledialog.askstring("Přejmenovat", f"Nový název pro '{old}':", initialvalue=old, parent=self.root)
+        c = (new or "").strip()
+        if not c or c == old:
+            return
+        if c in self.subjects:
+            return messagebox.showwarning("Duplicita", f"'{c}' už existuje.", parent=self.root)
+        self.subjects[c] = self.subjects.pop(old)
+        if old in self.colors:
+            self.colors[c] = self.colors.pop(old)
+        self._save_data()
+        self.show_subjects()
 
-        entry.focus_set()
-        entry.bind("<Return>", submit)
+    def _del_subj(self, name: str):
+        if messagebox.askyesno("Smazat", f"Smazat předmět '{name}'?", parent=self.root):
+            self.subjects.pop(name, None)
+            self.colors.pop(name, None)
+            self._save_data()
+            self.show_subjects()
 
-    def _create_subject(self, name: str):
-        if name not in self.subjects:
-            self.subjects[name] = {{}}
-            self._save_subjects()
-        self.show_decks_screen(name)
+    def show_decks(self, subj: str):
+        self.subj, self.deck, self.mode, self.card = subj, None, None, None
+        self._clear()
+        col, decks = self._color(subj), self.subjects[subj]
 
-    def show_decks_screen(self, subject_name: str):
-        self.current_subject = subject_name
-        self.current_deck = None
-        self.current_mode = None
-        self.current_card = None
-        self.draw_queue = []
-        self._clear_screen()
-
-        subj_color = self._get_subject_color(subject_name)
-        decks = self.subjects[subject_name]
-        total_cards = sum(len(c) for c in decks.values())
-
-        top = tk.Frame(self.main_container, bg=BG)
+        top = tk.Frame(self.main, bg=BG)
         top.pack(fill="x", pady=(0, 6))
+        self._btn(top, "← Předměty", self.show_subjects, sz=10, px=12, py=6).pack(side="left")
+        tw = tk.Frame(top, bg=col, padx=12, pady=3)
+        tw.pack(side="left", padx=(12, 0))
+        tk.Label(tw, text=subj, bg=col, fg=BG, font=("Segoe UI", 14, "bold")).pack()
+        rt = tk.Frame(top, bg=BG)
+        rt.pack(side="right")
+        self._mini_btn(rt, "Import balíčku", lambda: self._import_deck(subj), GREEN).pack(side="left", padx=(0, 6))
+        self._topmost_btn(rt).pack(side="left", padx=(0, 8))
+        self._pill(rt, f"{len(decks)} balíčků", col).pack(side="left")
 
-        self._make_btn(
-            top,
-            "← Předměty",
-            self.show_subjects_screen,
-            bg=PANEL,
-            fg=TEXT,
-            font_size=10,
-            padx=12,
-            pady=6,
-        ).pack(side="left")
-
-        title_wrap = tk.Frame(top, bg=subj_color, padx=12, pady=3)
-        title_wrap.pack(side="left", padx=(12, 0))
-        tk.Label(
-            title_wrap,
-            text=subject_name,
-            bg=subj_color,
-            fg="#080d1a",
-            font=("Segoe UI", 14, "bold"),
-        ).pack()
-
-        right_top = tk.Frame(top, bg=BG)
-        right_top.pack(side="right")
-        self._make_topmost_btn(right_top).pack(side="left", padx=(0, 8))
-        self._make_stat_pill(right_top, f"{{len(decks)}} balíčků  •  {{total_cards}} karet", subj_color).pack(side="left")
-
-        tk.Label(
-            self.main_container,
-            text="Vyber balíček ke cvičení, uprav jeho karty nebo vytvoř nový.",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 10),
-        ).pack(anchor="w", pady=(8, 12))
-
-        grid = tk.Frame(self.main_container, bg=BG)
+        tk.Label(self.main, text="Vyber balíček ke cvičení, uprav karty nebo vytvoř nový.", bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(8, 12))
+        grid = tk.Frame(self.main, bg=BG)
         grid.pack(fill="both", expand=True)
+        add_box = tk.Frame(self.main, bg=PANEL, highlightbackground=GREEN, highlightthickness=1, padx=14, pady=12)
 
-        items = list(decks.keys()) + ["__ADD_DECK__"]
-        for idx, deck_name in enumerate(items):
-            row = idx // 2
-            col = idx % 2
-            grid.columnconfigure(col, weight=1, uniform="deck")
+        for idx, dname in enumerate(list(decks) + ["__ADD__"]):
+            grid.columnconfigure(idx % 2, weight=1, uniform="d")
+            if dname == "__ADD__":
+                w = tk.Frame(grid, bg=GREEN, padx=1, pady=1)
+                b = tk.Button(w, text="+  Vytvořit nový balíček", command=lambda: self._inline_add(add_box, "Název nového balíčku...", self._add_deck),
+                              bg="#0c2e1d", fg=GREEN, activebackground="#12452b", activeforeground=TEXT, relief="flat", bd=0, font=("Segoe UI", 13, "bold"), pady=22, cursor="hand2", takefocus=0)
+                b.pack(fill="both", expand=True)
+                self._hover(b, "#0c2e1d", "#12452b")
+                w.grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=8, pady=8)
+                continue
 
-            if deck_name == "__ADD_DECK__":
-                add_wrap = tk.Frame(grid, bg=ACCENT_GREEN, padx=1, pady=1)
-                add_btn = tk.Button(
-                    add_wrap,
-                    text="+  Vytvořit nový balíček",
-                    command=lambda: self._open_inline_creator(add_box, "Název nového balíčku...", self._create_deck),
-                    bg="#0c2e1d",
-                    fg=ACCENT_GREEN,
-                    activebackground="#12452b",
-                    activeforeground=TEXT,
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 13, "bold"),
-                    pady=22,
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                add_btn.pack(fill="both", expand=True)
-                self._add_hover(add_btn, "#0c2e1d", "#12452b")
-                tile = add_wrap
-            else:
-                cnt = len(decks[deck_name])
-                card = tk.Frame(grid, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-                tk.Frame(card, bg=subj_color, height=4).pack(fill="x")
+            c = tk.Frame(grid, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+            tk.Frame(c, bg=col, height=4).pack(fill="x")
+            body = tk.Frame(c, bg=PANEL, padx=16, pady=12)
+            body.pack(fill="both", expand=True)
+            ob = tk.Button(body, text=dname, command=lambda d=dname: self.show_modes(subj, d), bg=PANEL, fg=TEXT, activebackground=PANEL_HOVER, activeforeground=TEXT, relief="flat", bd=0, font=("Segoe UI", 14, "bold"), anchor="w", cursor="hand2", takefocus=0)
+            ob.pack(fill="x")
+            self._hover(ob, PANEL, PANEL_HOVER)
+            tk.Label(body, text=f"{len(decks[dname])} karet", bg=PANEL, fg=MUTED, font=("Segoe UI", 10), anchor="w").pack(fill="x", pady=(4, 10))
+            act = tk.Frame(body, bg=PANEL)
+            act.pack(fill="x", side="bottom")
+            self._mini_btn(act, "Editace karet", lambda d=dname: self._edit_deck(subj, d), col, py=6).pack(side="left")
+            self._mini_btn(act, "Přejmenovat", lambda d=dname: self._ren_deck(subj, d), AMBER, px=8, py=6).pack(side="left", padx=(5, 0))
+            self._mini_btn(act, "Export", lambda d=dname: self._export_deck(subj, d), GREEN, px=8, py=6).pack(side="left", padx=(5, 0))
+            self._mini_btn(act, "Smazat", lambda d=dname: self._del_deck(subj, d), RED, "#3b1620", px=9, py=6).pack(side="right")
+            c.grid(row=idx // 2, column=idx % 2, sticky="nsew", padx=8, pady=8)
 
-                body = tk.Frame(card, bg=PANEL, padx=16, pady=12)
-                body.pack(fill="both", expand=True)
+    def _add_deck(self, dname: str):
+        self.subjects[self.subj].setdefault(dname, [])
+        self._save_data()
+        self.show_modes(self.subj, dname)
 
-                open_btn = tk.Button(
-                    body,
-                    text=deck_name,
-                    command=lambda d=deck_name: self.show_deck_mode_screen(subject_name, d),
-                    bg=PANEL,
-                    fg=TEXT,
-                    activebackground=PANEL_HOVER,
-                    activeforeground=TEXT,
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 14, "bold"),
-                    anchor="w",
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                open_btn.pack(fill="x")
-                self._add_hover(open_btn, PANEL, PANEL_HOVER)
-
-                tk.Label(
-                    body,
-                    text=f"{{cnt}} karet připraveno",
-                    bg=PANEL,
-                    fg=MUTED,
-                    font=("Segoe UI", 10),
-                    anchor="w",
-                ).pack(fill="x", pady=(4, 10))
-
-                actions = tk.Frame(body, bg=PANEL)
-                actions.pack(fill="x", side="bottom")
-
-                edit_btn = tk.Button(
-                    actions,
-                    text="Editace karet",
-                    command=lambda d=deck_name: self.open_deck_editor(subject_name, d),
-                    bg=PANEL_ALT,
-                    fg=subj_color,
-                    activebackground=PANEL_HOVER,
-                    activeforeground=TEXT,
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 9, "bold"),
-                    padx=12,
-                    pady=6,
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                edit_btn.pack(side="left")
-                self._add_hover(edit_btn, PANEL_ALT, PANEL_HOVER)
-
-                del_btn = tk.Button(
-                    actions,
-                    text="Smazat",
-                    command=lambda d=deck_name: self._delete_deck(subject_name, d),
-                    bg=PANEL_ALT,
-                    fg=ACCENT_RED,
-                    activebackground="#3b1620",
-                    activeforeground="#fecaca",
-                    relief="flat",
-                    bd=0,
-                    font=("Segoe UI", 9, "bold"),
-                    padx=10,
-                    pady=6,
-                    cursor="hand2",
-                    takefocus=0,
-                )
-                del_btn.pack(side="right")
-                self._add_hover(del_btn, PANEL_ALT, "#3b1620")
-
-                tile = card
-
-            tile.grid(row=row, column=col, sticky="nsew", padx=8, pady=8)
-
-        add_box = tk.Frame(
-            self.main_container,
-            bg=PANEL,
-            highlightbackground=ACCENT_GREEN,
-            highlightthickness=1,
-            padx=14,
-            pady=12,
-        )
-        add_box.pack(fill="x", padx=8, pady=(12, 0))
-        add_box.pack_forget()
-
-    def _delete_deck(self, subject_name: str, deck_name: str):
-        decks = self.subjects.get(subject_name, {{}})
-        if deck_name not in decks:
+    def _ren_deck(self, subj: str, old: str):
+        decks = self.subjects[subj]
+        new = simpledialog.askstring("Přejmenovat", f"Nový název pro '{old}':", initialvalue=old, parent=self.root)
+        c = (new or "").strip()
+        if not c or c == old:
             return
-        ok = messagebox.askyesno(
-            "Smazat balíček",
-            f"Opravdu chceš smazat balíček '{{deck_name}}' v předmětu '{{subject_name}}'?",
-            parent=self.root,
-        )
-        if not ok:
+        if c in decks:
+            return messagebox.showwarning("Duplicita", f"'{c}' už existuje.", parent=self.root)
+        decks[c] = decks.pop(old)
+        self._save_data()
+        self.show_decks(subj)
+
+    def _del_deck(self, subj: str, dname: str):
+        if messagebox.askyesno("Smazat", f"Smazat balíček '{dname}'?", parent=self.root):
+            self.subjects[subj].pop(dname, None)
+            self._save_data()
+            self.show_decks(subj)
+
+    def _import_deck(self, subj: str):
+        f = filedialog.askopenfilename(title=f"Import do '{subj}'", filetypes=[("JSON", "*.json"), ("Vše", "*.*")], parent=self.root)
+        if not f:
             return
-        del decks[deck_name]
-        self._save_subjects()
-        self.show_decks_screen(subject_name)
+        try:
+            raw = json.loads(Path(f).read_text(encoding="utf-8"))
+        except Exception as e:
+            return messagebox.showerror("Chyba", str(e), parent=self.root)
+        name, items = (str(raw.get("deck") or Path(f).stem).strip(), raw.get("cards")) if isinstance(raw, dict) else (Path(f).stem.strip(), raw)
+        if not name or not isinstance(items, list):
+            return messagebox.showwarning("Formát", "Neplatný balíček.", parent=self.root)
+        cards = [{"q": str(x["q"]).strip(), "a": str(x["a"]).strip()} for x in items if isinstance(x, dict) and "q" in x and "a" in x and str(x["q"]).strip() and str(x["a"]).strip()]
+        decks = self.subjects[subj]
+        final, n = name, 2
+        while final in decks:
+            final, n = f"{name} ({n})", n + 1
+        decks[final] = cards
+        self._save_data()
+        messagebox.showinfo("Hotovo", f"Importováno '{final}' ({len(cards)} karet).", parent=self.root)
+        self.show_decks(subj)
 
-    def _create_deck(self, deck_name: str):
-        decks = self.subjects[self.current_subject]
-        if deck_name not in decks:
-            decks[deck_name] = []
-            self._save_subjects()
-        self.show_deck_mode_screen(self.current_subject, deck_name)
+    def _export_deck(self, subj: str, dname: str, win=None):
+        p = filedialog.asksaveasfilename(title=f"Export '{dname}'", initialfile=f"{dname}.json", defaultextension=".json", filetypes=[("JSON", "*.json")], parent=win or self.root)
+        if p:
+            Path(p).write_text(json.dumps({"subject": subj, "deck": dname, "cards": self.subjects[subj][dname]}, indent=2, ensure_ascii=False), encoding="utf-8")
+            messagebox.showinfo("Hotovo", f"Uloženo do:\n{p}", parent=win or self.root)
 
-    def open_deck_editor(self, subject_name: str, deck_name: str):
-        subj_color = self._get_subject_color(subject_name)
-        cards = self.subjects[subject_name][deck_name]
-
+    def _edit_deck(self, subj: str, dname: str):
+        col, cards = self._color(subj), self.subjects[subj][dname]
         win = tk.Toplevel(self.root)
-        win.title(f"Editace — {{deck_name}}")
-        win.geometry("580x460")
-        win.minsize(460, 380)
+        win.title(f"Editace — {dname}")
+        win.geometry("640x520")
         win.configure(bg=BG)
         win.attributes("-topmost", self.always_on_top)
         win.transient(self.root)
         win.grab_set()
 
-        wrapper = tk.Frame(win, bg=BG, padx=22, pady=18)
-        wrapper.pack(fill="both", expand=True)
+        wrap = tk.Frame(win, bg=BG, padx=22, pady=18)
+        wrap.pack(fill="both", expand=True)
+        head = tk.Frame(wrap, bg=BG)
+        head.pack(fill="x", pady=(0, 12))
+        tk.Label(head, text=f"{subj}  /  {dname}", bg=BG, fg=col, font=("Segoe UI", 16, "bold")).pack(side="left")
+        cnt_lbl = tk.Label(head, text="", bg=SURFACE, fg=TEXT, font=("Segoe UI", 9, "bold"), padx=10, pady=4)
+        cnt_lbl.pack(side="right")
 
-        head = tk.Frame(wrapper, bg=BG)
-        head.pack(fill="x", pady=(0, 14))
+        sr = tk.Frame(wrap, bg=BG)
+        sr.pack(fill="x", pady=(0, 10))
+        s_ent = tk.Entry(sr, bg=PANEL, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Segoe UI", 10))
+        s_ent.pack(side="left", expand=True, fill="x", ipady=6, padx=(0, 8))
+        self._ph(s_ent, "Hledat v kartách...")
+        self._mini_btn(sr, "Export JSON", lambda: self._export_deck(subj, dname, win), GREEN, py=6).pack(side="right")
 
-        tk.Label(
-            head,
-            text=f"{{subject_name}}  /  {{deck_name}}",
-            bg=BG,
-            fg=subj_color,
-            font=("Segoe UI", 16, "bold"),
-        ).pack(side="left")
+        ar = tk.Frame(wrap, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=12)
+        ar.pack(fill="x", pady=(0, 12))
+        q_ent = tk.Entry(ar, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Segoe UI", 10))
+        q_ent.pack(side="left", expand=True, fill="x", ipady=7, padx=(0, 8))
+        self._ph(q_ent, "Otázka / slovíčko...")
+        a_ent = tk.Entry(ar, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Segoe UI", 10))
+        a_ent.pack(side="left", expand=True, fill="x", ipady=7, padx=(0, 8))
+        self._ph(a_ent, "Odpověď / překlad...")
 
-        count_lbl = tk.Label(
-            head,
-            text="",
-            bg=SURFACE,
-            fg=TEXT,
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=4,
-        )
-        count_lbl.pack(side="right")
+        edit_idx, vis = [None], []
+        add_b = self._btn(ar, "+ Přidat", lambda: save_card(), BLUE, "#06283d", "#7dd3fc", 10, 14, 7)
+        add_b.pack(side="left")
 
-        add_row = tk.Frame(wrapper, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=12)
-        add_row.pack(fill="x", pady=(0, 12))
+        lb = tk.Listbox(wrap, bg=PANEL, fg=TEXT, selectbackground=col, selectforeground=BG, relief="flat", highlightthickness=1, highlightbackground=BORDER, font=("Segoe UI", 10), activestyle="none")
+        lb.pack(fill="both", expand=True, pady=(0, 12))
 
-        q_entry = tk.Entry(add_row, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Segoe UI", 10))
-        q_entry.pack(side="left", expand=True, fill="x", ipady=7, padx=(0, 8))
-        self._add_placeholder(q_entry, "Otázka / slovíčko...")
+        def refresh(_e=None):
+            q = _norm(self._val(s_ent))
+            lb.delete(0, "end")
+            vis.clear()
+            for i, c in enumerate(cards):
+                if not q or q in _norm(f"{c['q']} {c['a']}"):
+                    vis.append(i)
+                    lb.insert("end", f"  {len(vis)}.   {c['q']}   →   {c['a']}")
+            cnt_lbl.config(text=f"{len(vis)} / {len(cards)} karet")
 
-        a_entry = tk.Entry(add_row, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Segoe UI", 10))
-        a_entry.pack(side="left", expand=True, fill="x", ipady=7, padx=(0, 8))
-        self._add_placeholder(a_entry, "Odpověď / překlad...")
+        def sel_real():
+            s = lb.curselection()
+            return vis[s[0]] if s and 0 <= s[0] < len(vis) else None
 
-        listbox = tk.Listbox(
-            wrapper,
-            bg=PANEL,
-            fg=TEXT,
-            selectbackground=subj_color,
-            selectforeground="#080d1a",
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            font=("Segoe UI", 10),
-            activestyle="none",
-        )
-        listbox.pack(fill="both", expand=True, pady=(0, 12))
+        def reset_f():
+            edit_idx[0] = None
+            add_b.button.config(text="+ Přidat")
+            self._set_ph_val(q_ent, "")
+            self._set_ph_val(a_ent, "")
 
-        def refresh_list():
-            listbox.delete(0, "end")
-            for idx, c in enumerate(cards, start=1):
-                listbox.insert("end", f"  {{idx}}.   {{c['q']}}   →   {{c['a']}}")
-            count_lbl.config(text=f"{{len(cards)}} karet")
-
-        def add_item(_e=None):
-            q = self._get_val(q_entry)
-            a = self._get_val(a_entry)
+        def save_card(_e=None):
+            q, a = self._val(q_ent), self._val(a_ent)
             if not q or not a:
                 return "break"
-            cards.append({{"q": q, "a": a}})
-            self._save_subjects()
-            self._set_entry_text(q_entry, "")
-            self._set_entry_text(a_entry, "")
-            q_entry.focus_set()
-            refresh_list()
+            if edit_idx[0] is not None:
+                cards[edit_idx[0]] = {"q": q, "a": a}
+            else:
+                cards.append({"q": q, "a": a})
+            self._save_data()
+            reset_f()
+            q_ent.focus_set()
+            refresh()
             return "break"
 
-        def del_item():
-            sel = listbox.curselection()
-            if not sel:
-                messagebox.showinfo("Výběr", "Vyber položku, kterou chceš smazat.", parent=win)
-                return
-            card = cards[sel[0]]
-            ok = messagebox.askyesno(
-                "Smazat kartu",
-                f"Opravdu chceš smazat kartu '{{card['q']}} → {{card['a']}}'?",
-                parent=win,
-            )
-            if not ok:
-                return
-            cards.pop(sel[0])
-            self._save_subjects()
-            refresh_list()
+        def edit_sel(_e=None):
+            i = sel_real()
+            if i is None:
+                return messagebox.showinfo("Výběr", "Vyber kartu.", parent=win)
+            edit_idx[0] = i
+            add_b.button.config(text="Uložit změnu")
+            self._set_ph_val(q_ent, cards[i]["q"])
+            self._set_ph_val(a_ent, cards[i]["a"])
+            q_ent.focus_set()
 
-        def close_editor():
+        def del_sel():
+            i = sel_real()
+            if i is None:
+                return messagebox.showinfo("Výběr", "Vyber kartu.", parent=win)
+            if messagebox.askyesno("Smazat", f"Smazat '{cards[i]['q']} → {cards[i]['a']}'?", parent=win):
+                cards.pop(i)
+                if edit_idx[0] == i:
+                    reset_f()
+                self._save_data()
+                refresh()
+
+        def close_ed(_e=None):
             win.destroy()
-            self.show_decks_screen(subject_name)
+            self.show_decks(subj)
 
-        self._make_btn(
-            add_row,
-            "+ Přidat",
-            add_item,
-            bg=ACCENT_BLUE,
-            fg="#06283d",
-            hover_bg="#7dd3fc",
-            font_size=10,
-            padx=14,
-            pady=7,
-        ).pack(side="left")
-        a_entry.bind("<Return>", add_item)
+        s_ent.bind("<KeyRelease>", refresh)
+        a_ent.bind("<Return>", save_card)
+        lb.bind("<Double-Button-1>", edit_sel)
+        win.bind("<Escape>", close_ed)
+        win.protocol("WM_DELETE_WINDOW", close_ed)
 
-        bottom = tk.Frame(wrapper, bg=BG)
-        bottom.pack(fill="x")
+        bot = tk.Frame(wrap, bg=BG)
+        bot.pack(fill="x")
+        self._btn(bot, "Upravit vybrané", edit_sel, PANEL, AMBER, PANEL_HOVER, 10, 14, 8, AMBER).pack(side="left", padx=(0, 8))
+        self._btn(bot, "Smazat vybrané", del_sel, PANEL, RED, "#3b1620", 10, 14, 8, RED).pack(side="left")
+        self._btn(bot, "Hotovo", close_ed, GREEN, "#052e16", "#34d399", 10, 18, 8).pack(side="right")
+        refresh()
 
-        self._make_btn(
-            bottom,
-            "Smazat vybrané",
-            del_item,
-            bg=PANEL,
-            fg=ACCENT_RED,
-            hover_bg="#3b1620",
-            font_size=10,
-            padx=14,
-            pady=8,
-            highlight=ACCENT_RED,
-        ).pack(side="left")
+    def show_modes(self, subj: str, dname: str):
+        self.subj, self.deck, self.mode, self.card = subj, dname, None, None
+        self._clear()
+        col = self._color(subj)
 
-        self._make_btn(
-            bottom,
-            "Hotovo",
-            close_editor,
-            bg=ACCENT_GREEN,
-            fg="#052e16",
-            hover_bg="#34d399",
-            font_size=10,
-            padx=18,
-            pady=8,
-        ).pack(side="right")
-
-        win.protocol("WM_DELETE_WINDOW", close_editor)
-        refresh_list()
-
-    def show_deck_mode_screen(self, subject_name: str, deck_name: str):
-        self.current_subject = subject_name
-        self.current_deck = deck_name
-        self.current_mode = None
-        self.current_card = None
-        self.draw_queue = []
-        self._clear_screen()
-
-        subj_color = self._get_subject_color(subject_name)
-        cnt = len(self.subjects[subject_name][deck_name])
-
-        top = tk.Frame(self.main_container, bg=BG)
+        top = tk.Frame(self.main, bg=BG)
         top.pack(fill="x", pady=(0, 8))
+        self._btn(top, "← Balíčky", lambda: self.show_decks(subj), sz=10, px=12, py=6).pack(side="left")
+        tk.Label(top, text=f"{subj}  /  {dname}", bg=BG, fg=col, font=("Segoe UI", 18, "bold")).pack(side="left", padx=(14, 0))
+        rt = tk.Frame(top, bg=BG)
+        rt.pack(side="right")
+        self._topmost_btn(rt).pack(side="left", padx=(0, 8))
+        self._pill(rt, f"{len(self.subjects[subj][dname])} karet", col).pack(side="left")
 
-        self._make_btn(
-            top,
-            "← Balíčky",
-            lambda: self.show_decks_screen(subject_name),
-            bg=PANEL,
-            fg=TEXT,
-            font_size=10,
-            padx=12,
-            pady=6,
-        ).pack(side="left")
-
-        tk.Label(
-            top,
-            text=f"{{subject_name}}  /  {{deck_name}}",
-            bg=BG,
-            fg=subj_color,
-            font=("Segoe UI", 18, "bold"),
-        ).pack(side="left", padx=(14, 0))
-
-        right_top = tk.Frame(top, bg=BG)
-        right_top.pack(side="right")
-        self._make_topmost_btn(right_top).pack(side="left", padx=(0, 8))
-        self._make_stat_pill(right_top, f"{{cnt}} karet", subj_color).pack(side="left")
-
-        tk.Label(
-            self.main_container,
-            text="Vyber, jak si chceš balíček procvičit.",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 10),
-        ).pack(anchor="w", pady=(6, 16))
-
-        grid = tk.Frame(self.main_container, bg=BG)
+        tk.Label(self.main, text="Vyber režim procvičování.", bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(6, 16))
+        grid = tk.Frame(self.main, bg=BG)
         grid.pack(fill="both", expand=True)
-        grid.columnconfigure(0, weight=1, uniform="mode")
-        grid.columnconfigure(1, weight=1, uniform="mode")
+        grid.columnconfigure(0, weight=1, uniform="m")
+        grid.columnconfigure(1, weight=1, uniform="m")
         grid.rowconfigure(0, weight=1)
 
-        quiz_card = tk.Frame(grid, bg=PANEL, highlightbackground=ACCENT_BLUE, highlightthickness=1)
-        tk.Frame(quiz_card, bg=ACCENT_BLUE, height=5).pack(fill="x")
-        quiz_btn = tk.Button(
-            quiz_card,
-            text="QUIZ\\n\\nVýběr ze 3 možností\\nKlávesy 1–3 pro rychlou volbu",
-            command=lambda: self.show_practice_screen(subject_name, deck_name, "quiz"),
-            bg=PANEL,
-            fg=TEXT,
-            activebackground=PANEL_HOVER,
-            activeforeground=TEXT,
-            relief="flat",
-            bd=0,
-            font=("Segoe UI", 13, "bold"),
-            cursor="hand2",
-            takefocus=0,
-        )
-        quiz_btn.pack(fill="both", expand=True, padx=16, pady=16)
-        self._add_hover(quiz_btn, PANEL, PANEL_HOVER)
-        quiz_card.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        for i, (m, title, desc, ac) in enumerate([
+            ("quiz", "QUIZ", "Výběr ze 3 možností\n1–3 volba • Space/N další", BLUE),
+            ("test", "TEST", "Napíšeš odpověď sám\nEnter kontrola • H nápověda • Space/N další", PURPLE),
+        ]):
+            card = tk.Frame(grid, bg=PANEL, highlightbackground=ac, highlightthickness=1)
+            tk.Frame(card, bg=ac, height=5).pack(fill="x")
+            b = tk.Button(card, text=f"{title}\n\n{desc}", command=lambda mode=m: self.show_practice(subj, dname, mode),
+                          bg=PANEL, fg=TEXT, activebackground=PANEL_HOVER, activeforeground=TEXT, relief="flat", bd=0, font=("Segoe UI", 13, "bold"), cursor="hand2", takefocus=0)
+            b.pack(fill="both", expand=True, padx=16, pady=16)
+            self._hover(b, PANEL, PANEL_HOVER)
+            card.grid(row=0, column=i, sticky="nsew", padx=8, pady=8)
 
-        test_card = tk.Frame(grid, bg=PANEL, highlightbackground=ACCENT_PURPLE, highlightthickness=1)
-        tk.Frame(test_card, bg=ACCENT_PURPLE, height=5).pack(fill="x")
-        test_btn = tk.Button(
-            test_card,
-            text="TEST\\n\\nNapíšeš odpověď sám\\nEnter pro kontrolu i další kartu",
-            command=lambda: self.show_practice_screen(subject_name, deck_name, "test"),
-            bg=PANEL,
-            fg=TEXT,
-            activebackground=PANEL_HOVER,
-            activeforeground=TEXT,
-            relief="flat",
-            bd=0,
-            font=("Segoe UI", 13, "bold"),
-            cursor="hand2",
-            takefocus=0,
-        )
-        test_btn.pack(fill="both", expand=True, padx=16, pady=16)
-        self._add_hover(test_btn, PANEL, PANEL_HOVER)
-        test_card.grid(row=0, column=1, sticky="nsew", padx=8, pady=8)
+    # --- practice ---
+    def _qa(self, c):
+        return (c["a"], c["q"]) if self.reverse_dir else (c["q"], c["a"])
 
-    def show_practice_screen(self, subject_name: str, deck_name: str, mode: str):
-        self.current_subject = subject_name
-        self.current_deck = deck_name
-        self.current_mode = mode
-        self.current_card = None
-        self.draw_queue = []
-        self.answered_current = False
-        self._clear_screen()
+    def _cards(self):
+        return self.subjects[self.subj][self.deck]
 
-        subj_color = self._get_subject_color(subject_name)
-        mode_accent = ACCENT_BLUE if mode == "quiz" else ACCENT_PURPLE
-        mode_label = "QUIZ" if mode == "quiz" else "TEST"
+    def show_practice(self, subj: str, dname: str, mode: str):
+        self.subj, self.deck, self.mode, self.card = subj, dname, mode, None
+        self.answered = False
+        self._clear()
+        col, cards = self._color(subj), self._cards()
 
-        top = tk.Frame(self.main_container, bg=BG)
-        top.pack(fill="x", pady=(0, 12))
+        top = tk.Frame(self.main, bg=BG)
+        top.pack(fill="x", pady=(0, 8))
+        self._btn(top, "← Režimy", lambda: self.show_modes(subj, dname), sz=10, px=12, py=6).pack(side="left")
+        tk.Label(top, text=f"{subj}  /  {dname}", bg=BG, fg=col, font=("Segoe UI", 17, "bold")).pack(side="left", padx=(14, 0))
+        rt = tk.Frame(top, bg=BG)
+        rt.pack(side="right")
+        self._topmost_btn(rt).pack(side="left", padx=(0, 8))
+        self._pill(rt, f"{len(cards)} karet", col).pack(side="left")
 
-        self._make_btn(
-            top,
-            "← Režimy",
-            lambda: self.show_deck_mode_screen(subject_name, deck_name),
-            bg=PANEL,
-            fg=TEXT,
-            font_size=10,
-            padx=12,
-            pady=6,
-        ).pack(side="left")
+        sb = tk.Frame(self.main, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=7)
+        sb.pack(fill="x", pady=(0, 10))
+        self.good_lbl = tk.Label(sb, text="Správně: 0", bg=PANEL, fg=GREEN, font=("Segoe UI", 10, "bold"))
+        self.good_lbl.pack(side="left", padx=(0, 12))
+        self.bad_lbl = tk.Label(sb, text="Špatně: 0", bg=PANEL, fg=RED, font=("Segoe UI", 10, "bold"))
+        self.bad_lbl.pack(side="left", padx=(0, 12))
+        self.acc_lbl = tk.Label(sb, text="Úspěšnost: 0 % (0/0)", bg=PANEL, fg=TEXT, font=("Segoe UI", 10, "bold"))
+        self.acc_lbl.pack(side="left", padx=(0, 12))
+        self.timer_lbl = tk.Label(sb, text="Čas: 00:00", bg=PANEL, fg=BLUE, font=("Segoe UI", 10, "bold"))
+        self.timer_lbl.pack(side="left")
 
-        tk.Label(
-            top,
-            text=f"{{subject_name}}  /  {{deck_name}}",
-            bg=BG,
-            fg=subj_color,
-            font=("Segoe UI", 17, "bold"),
-        ).pack(side="left", padx=(14, 0))
+        self._mini_btn(sb, "Vynulovat", self._restart_round, MUTED, py=4).pack(side="right")
+        self.order_btn = self._mini_btn(sb, "", self._toggle_order, py=4)
+        self.order_btn.pack(side="right", padx=(0, 6))
+        self.dir_btn = self._mini_btn(sb, "", self._toggle_dir, py=4)
+        self.dir_btn.pack(side="right", padx=(0, 6))
+        self._sync_toggles()
 
-        right_top = tk.Frame(top, bg=BG)
-        right_top.pack(side="right")
-        self._make_topmost_btn(right_top).pack(side="left", padx=(0, 8))
-        self._make_stat_pill(right_top, mode_label, mode_accent).pack(side="left")
-
-        self.card_box = tk.Frame(
-            self.main_container,
-            bg=PANEL,
-            highlightbackground=subj_color,
-            highlightthickness=2,
-        )
-        self.card_box.pack(fill="both", expand=True, pady=(0, 12))
-
-        self.card_top_bar = tk.Frame(self.card_box, bg=PANEL, padx=18, pady=10)
-        self.card_top_bar.pack(fill="x")
-
-        self.badge_lbl = tk.Label(
-            self.card_top_bar,
-            text="OTÁZKA",
-            bg=SURFACE,
-            fg=subj_color,
-            font=("Segoe UI", 9, "bold"),
-            padx=10,
-            pady=3,
-        )
+        self.card_box = tk.Frame(self.main, bg=PANEL, highlightbackground=col, highlightthickness=2)
+        self.card_box.pack(fill="both", expand=True, pady=(0, 10))
+        self.card_top = tk.Frame(self.card_box, bg=PANEL, padx=18, pady=10)
+        self.card_top.pack(fill="x")
+        self.badge_lbl = tk.Label(self.card_top, text="OTÁZKA", bg=SURFACE, fg=col, font=("Segoe UI", 9, "bold"), padx=10, pady=3)
         self.badge_lbl.pack(side="left")
-
-        self.progress_lbl = tk.Label(
-            self.card_top_bar,
-            text="",
-            bg=PANEL,
-            fg=MUTED,
-            font=("Segoe UI", 9, "bold"),
-        )
-        self.progress_lbl.pack(side="right")
-
-        self.word_lbl = tk.Label(
-            self.card_box,
-            text="",
-            bg=PANEL,
-            fg=TEXT,
-            font=("Segoe UI", 25, "bold"),
-            wraplength=660,
-            justify="center",
-        )
+        self.prog_lbl = tk.Label(self.card_top, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 9, "bold"))
+        self.prog_lbl.pack(side="right")
+        self.word_lbl = tk.Label(self.card_box, text="", bg=PANEL, fg=TEXT, font=("Segoe UI", 25, "bold"), wraplength=680, justify="center")
         self.word_lbl.pack(expand=True, padx=24)
-
-        self.sub_lbl = tk.Label(
-            self.card_box,
-            text="",
-            bg=PANEL,
-            fg=MUTED,
-            font=("Segoe UI", 11, "bold"),
-            wraplength=660,
-            justify="center",
-        )
+        self.sub_lbl = tk.Label(self.card_box, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 11, "bold"), wraplength=680, justify="center")
         self.sub_lbl.pack(pady=(0, 16))
 
-        self.options_frame = tk.Frame(self.main_container, bg=BG)
-        self.options_frame.pack(fill="x")
+        self.opts_fr = tk.Frame(self.main, bg=BG)
+        self.opts_fr.pack(fill="x")
 
-        self.test_input_frame = tk.Frame(
-            self.main_container,
-            bg=PANEL,
-            highlightbackground=BORDER,
-            highlightthickness=1,
-            padx=12,
-            pady=10,
-        )
-        self.answer_entry = tk.Entry(
-            self.test_input_frame,
-            bg=BG,
-            fg=TEXT,
-            insertbackground=TEXT,
-            relief="flat",
-            font=("Segoe UI", 11),
-        )
-        self.answer_entry.pack(side="left", expand=True, fill="x", ipady=8, padx=(0, 10))
-        self._add_placeholder(self.answer_entry, "Napiš odpověď...")
-
-        self._make_btn(
-            self.test_input_frame,
-            "Zkontrolovat",
-            self.check_test_answer,
-            bg=ACCENT_BLUE,
-            fg="#06283d",
-            hover_bg="#7dd3fc",
-            font_size=10,
-            padx=16,
-            pady=8,
-        ).pack(side="left")
-
+        self.input_fr = tk.Frame(self.main, bg=PANEL, highlightbackground=BORDER, highlightthickness=1, padx=12, pady=10)
+        self.ans_entry = tk.Entry(self.input_fr, bg=BG, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Segoe UI", 11))
+        self.ans_entry.pack(side="left", expand=True, fill="x", ipady=8, padx=(0, 8))
+        self._ph(self.ans_entry, "Napiš odpověď...")
+        self.hint_btn = self._mini_btn(self.input_fr, "Nápověda (H)", self._show_hint, AMBER, py=8)
+        self.hint_btn.pack(side="left", padx=(0, 8))
+        self._btn(self.input_fr, "Zkontrolovat", self._check_test, BLUE, "#06283d", "#7dd3fc", 10, 16, 8).pack(side="left")
         if mode == "test":
-            self.test_input_frame.pack(fill="x")
+            self.input_fr.pack(fill="x")
 
-        self.next_btn_wrap = self._make_btn(
-            self.main_container,
-            "Další karta →",
-            self.next_card,
-            bg=ACCENT_BLUE,
-            fg="#06283d",
-            hover_bg="#7dd3fc",
-            font_size=11,
-            pady=10,
-        )
+        self.next_wrap = self._btn(self.main, "Další karta →", self._next, BLUE, "#06283d", "#7dd3fc", 11, 16, 10)
+        self.summary_fr = tk.Frame(self.main, bg=BG)
 
-        self.next_card()
+        self._reset_round_state(cards)
+        self._start_timer(reset=True)
+        self._next()
 
-    def _get_cards(self):
-        return self.subjects[self.current_subject][self.current_deck]
+    def _sync_toggles(self):
+        if self.dir_btn:
+            self.dir_btn.config(text="Směr: A → Q" if self.reverse_dir else "Směr: Q → A", fg=PURPLE if self.reverse_dir else TEXT)
+        if self.order_btn:
+            self.order_btn.config(text="Pořadí: Popořadě" if self.ordered else "Pořadí: Náhodně", fg=BLUE if self.ordered else TEXT)
 
-    def _build_options_for_card(self, target_card: dict, all_cards: list):
-        for w in self.options_frame.winfo_children():
-            w.destroy()
-        self.option_buttons = []
+    def _toggle_dir(self):
+        self.reverse_dir = not self.reverse_dir
+        self._sync_toggles()
+        if self.deck and self.mode:
+            self._restart_round()
 
-        subj_color = self._get_subject_color(self.current_subject)
-        num_choices = min(3, len(all_cards))
+    def _toggle_order(self):
+        self.ordered = not self.ordered
+        self._sync_toggles()
+        if self.deck and self.mode:
+            self._restart_round()
 
-        other_answers = []
-        seen = {{_norm(target_card["a"])}}
-        others = [c for c in all_cards if c is not target_card]
-        random.shuffle(others)
-
-        for c in others:
-            n = _norm(c["a"])
-            if n not in seen:
-                seen.add(n)
-                other_answers.append(c["a"])
-            if len(other_answers) >= num_choices - 1:
-                break
-
-        choices = [target_card["a"]] + other_answers
-        random.shuffle(choices)
-
-        for idx, ans_text in enumerate(choices):
-            wrap = self._make_btn(
-                self.options_frame,
-                f"[{{idx + 1}}]   {{ans_text}}",
-                lambda _c=None: None,
-                bg=PANEL,
-                fg=TEXT,
-                hover_bg=PANEL_HOVER,
-                font_size=11,
-                pady=10,
-                highlight=subj_color,
-            )
-            wrap.button.config(command=lambda chosen=ans_text, w_ref=wrap: self._choose_option(chosen, w_ref))
-            wrap.pack(fill="x", pady=4)
-            self.option_buttons.append(wrap)
-
-    def _choose_option(self, chosen_text: str, chosen_wrap):
-        if not self.current_card or self.answered_current:
-            return
-
-        self.answered_current = True
-        correct_ans = self.current_card["a"]
-        is_right = _is_answer_correct(chosen_text, correct_ans)
-
-        for wrap in self.option_buttons:
-            wrap.button.config(state="disabled", cursor="arrow")
-            btn_txt = wrap.button.cget("text")
-            raw_ans = btn_txt.split("]   ", 1)[1] if "]   " in btn_txt else btn_txt
-
-            if _is_answer_correct(raw_ans, correct_ans):
-                wrap.config(bg=ACCENT_GREEN)
-                wrap.button.config(bg="#14532d", fg="#dcfce7", disabledforeground="#dcfce7")
-            elif wrap is chosen_wrap and not is_right:
-                wrap.config(bg=ACCENT_RED)
-                wrap.button.config(bg="#7f1d1d", fg="#fee2e2", disabledforeground="#fee2e2")
-            else:
-                wrap.config(bg=BORDER)
-                wrap.button.config(bg=PANEL, fg=MUTED, disabledforeground=MUTED)
-
-        self._apply_result_visuals(
-            is_right=is_right,
-            correct_ans=correct_ans,
-            detail_text=f"Tvoje volba: {{chosen_text}}",
-        )
-
-    def check_test_answer(self):
-        if not self.current_card or self.answered_current or not self.answer_entry:
-            return
-
-        user_ans = self._get_val(self.answer_entry)
-        if not user_ans:
-            return
-
-        self.answered_current = True
-        correct_ans = self.current_card["a"]
-        is_right = _is_answer_correct(user_ans, correct_ans)
-        self.answer_entry.config(state="disabled")
-
-        self._apply_result_visuals(
-            is_right=is_right,
-            correct_ans=correct_ans,
-            detail_text=f"Tvoje odpověď: {{user_ans}}",
-        )
-
-    def _apply_result_visuals(self, is_right: bool, correct_ans: str, detail_text: str):
-        if is_right:
-            self.card_box.config(bg=PANEL_ALT, highlightbackground=ACCENT_GREEN)
-            self.card_top_bar.config(bg=PANEL_ALT)
-            self.badge_lbl.config(bg="#14532d", fg="#86efac", text="SPRÁVNĚ")
-            self.progress_lbl.config(bg=PANEL_ALT, fg=ACCENT_GREEN)
-            self.word_lbl.config(bg=PANEL_ALT, fg=TEXT, text=correct_ans)
-            self.sub_lbl.config(bg=PANEL_ALT, fg="#86efac", text=f"Otázka: {{self.current_card['q']}}  •  {{detail_text}}")
+    def _build_queue(self, cards, keep_wrong=False):
+        if keep_wrong:
+            q = [c for c in self.wrong_cards if c in self._cards()]
+            self.queue = list(reversed(q)) if self.ordered else random.sample(q, len(q))
+        elif self.ordered:
+            self.queue = list(reversed(cards))
         else:
-            self.card_box.config(bg=PANEL_ALT, highlightbackground=ACCENT_RED)
-            self.card_top_bar.config(bg=PANEL_ALT)
-            self.badge_lbl.config(bg="#7f1d1d", fg="#fca5a5", text="ŠPATNĚ")
-            self.progress_lbl.config(bg=PANEL_ALT, fg=ACCENT_RED)
-            self.word_lbl.config(bg=PANEL_ALT, fg=TEXT, text=f"Správně: {{correct_ans}}")
-            self.sub_lbl.config(bg=PANEL_ALT, fg="#fca5a5", text=detail_text)
+            self.queue = list(cards)
+            random.shuffle(self.queue)
+            if len(self.queue) > 1 and self.queue[-1] is self.card:
+                self.queue[-1], self.queue[0] = self.queue[0], self.queue[-1]
+        self.total_round = len(self.queue)
 
-        if self.next_btn_wrap:
-            self.next_btn_wrap.pack(fill="x", pady=(10, 0))
+    def _reset_round_state(self, cards, keep_wrong=False):
+        self.good = self.bad = 0
+        self.wrong_cards = []
+        self.finished = False
+        self.elapsed = 0.0
+        self._build_queue(cards, keep_wrong=keep_wrong)
+        self._upd_score()
 
-    def next_card(self):
-        cards = self._get_cards()
-        self.answered_current = False
+    def _upd_score(self):
+        t = self.good + self.bad
+        pct = int(round((self.good / t) * 100)) if t else 0
+        if self.good_lbl:
+            self.good_lbl.config(text=f"Správně: {self.good}")
+            self.bad_lbl.config(text=f"Špatně: {self.bad}")
+            self.acc_lbl.config(text=f"Úspěšnost: {pct} % ({self.good}/{t})")
 
-        if self.next_btn_wrap:
-            self.next_btn_wrap.pack_forget()
+    def _restart_round(self, keep_wrong=False):
+        self.card = None
+        self.answered = False
+        self._reset_round_state(self._cards(), keep_wrong=keep_wrong)
+        if self.summary_fr:
+            self.summary_fr.pack_forget()
+            for ch in self.summary_fr.winfo_children():
+                ch.destroy()
+        if self.mode == "test" and self.input_fr:
+            self.input_fr.pack(fill="x")
+        self._start_timer(reset=True)
+        self._next()
 
-        if self.answer_entry:
-            self.answer_entry.config(state="normal")
-            self._set_entry_text(self.answer_entry, "")
+    def _show_hint(self):
+        if self.card and self.mode == "test" and not self.answered and not self.finished and not self.hint_used:
+            _, exp = self._qa(self.card)
+            h = _hint(exp)
+            if h and self.sub_lbl:
+                self.hint_used = True
+                self.sub_lbl.config(fg=AMBER, text=f"Nápověda: {h}")
+                if self.hint_btn:
+                    self.hint_btn.config(state="disabled", fg=MUTED)
+
+    def _record_result(self, ok: bool, prompt: str, correct: str, detail: str):
+        self.answered = True
+        if ok:
+            self.good += 1
+        else:
+            self.bad += 1
+            if self.card not in self.wrong_cards:
+                self.wrong_cards.append(self.card)
+        self._upd_score()
+
+        ac = GREEN if ok else RED
+        self.card_box.config(bg=PANEL_ALT, highlightbackground=ac)
+        self.card_top.config(bg=PANEL_ALT)
+        self.badge_lbl.config(bg="#14532d" if ok else "#7f1d1d", fg="#86efac" if ok else "#fca5a5", text="SPRÁVNĚ" if ok else "ŠPATNĚ")
+        self.prog_lbl.config(bg=PANEL_ALT, fg=ac)
+        self.word_lbl.config(bg=PANEL_ALT, fg=TEXT, text=correct if ok else f"Správně: {correct}")
+        self.sub_lbl.config(bg=PANEL_ALT, fg="#86efac" if ok else "#fca5a5", text=(f"Zadání: {prompt}  •  {detail}" if ok else detail))
+
+        if self.next_wrap:
+            self.next_wrap.button.config(text="Dokončit kolo →" if not self.queue else "Další karta →")
+            self.next_wrap.pack(fill="x", pady=(10, 0))
+
+    def _choose_opt(self, chosen: str, wrap):
+        if not self.card or self.answered or self.finished:
+            return
+        prompt, correct = self._qa(self.card)
+        ok = _is_correct(chosen, correct)
+        for w in self.opt_btns:
+            w.button.config(state="disabled", cursor="arrow")
+            raw = w.button.cget("text").split("]   ", 1)[-1]
+            if _is_correct(raw, correct):
+                w.config(bg=GREEN)
+                w.button.config(bg="#14532d", fg="#dcfce7", disabledforeground="#dcfce7")
+            elif w is wrap and not ok:
+                w.config(bg=RED)
+                w.button.config(bg="#7f1d1d", fg="#fee2e2", disabledforeground="#fee2e2")
+            else:
+                w.config(bg=BORDER)
+                w.button.config(bg=PANEL, fg=MUTED, disabledforeground=MUTED)
+        self._record_result(ok, prompt, correct, f"Tvoje volba: {chosen}")
+
+    def _check_test(self):
+        if not self.card or self.answered or self.finished or not self.ans_entry:
+            return
+        u = self._val(self.ans_entry)
+        if not u:
+            return
+        prompt, correct = self._qa(self.card)
+        self.ans_entry.config(state="disabled")
+        if self.hint_btn:
+            self.hint_btn.config(state="disabled")
+        self._record_result(_is_correct(u, correct), prompt, correct, f"Tvoje odpověď: {u}")
+
+    def _show_summary(self):
+        self.finished, self.card, self.answered = True, None, False
+        self._pause_timer()
+        if self.next_wrap:
+            self.next_wrap.pack_forget()
+        if self.input_fr:
+            self.input_fr.pack_forget()
+        for w in self.opts_fr.winfo_children():
+            w.destroy()
+        self.opt_btns = []
+
+        t = self.good + self.bad
+        pct = int(round((self.good / t) * 100)) if t else 0
+        avg = (self.elapsed / t) if t else 0.0
+        rc = GREEN if pct >= 70 else (AMBER if pct >= 40 else RED)
+
+        self.card_box.config(bg=PANEL_ALT, highlightbackground=rc)
+        self.card_top.config(bg=PANEL_ALT)
+        self.badge_lbl.config(bg=SURFACE, fg=rc, text="DOKONČENO")
+        self.prog_lbl.config(bg=PANEL_ALT, fg=rc, text=f"Skóre {self.good} / {t}")
+        self.word_lbl.config(bg=PANEL_ALT, fg=TEXT, text=f"Úspěšnost: {pct} %")
+        self.sub_lbl.config(bg=PANEL_ALT, fg=TEXT, text=f"Dobře: {self.good}   •   Špatně: {self.bad}   •   Čas: {_fmt_time(self.elapsed)} (průměr {avg:.1f} s/karta)")
+
+        if self.summary_fr:
+            row = tk.Frame(self.summary_fr, bg=PANEL)
+            row.pack(fill="x")
+            self._btn(row, "Procvičit znovu vše", lambda: self._restart_round(False), BLUE, "#06283d", "#7dd3fc", 10, 14, 9).pack(side="left", expand=True, fill="x", padx=(0, 8 if self.wrong_cards else 0))
+            if self.wrong_cards:
+                self._btn(row, f"Procvičit chybné ({len(self.wrong_cards)})", lambda: self._restart_round(True), AMBER, "#291702", "#fbbf24", 10, 14, 9).pack(side="left", expand=True, fill="x")
+            self.summary_fr.pack(fill="x", pady=(8, 0))
+
+    def _next(self):
+        cards = self._cards()
+        self.answered = self.hint_used = False
+        if self.next_wrap:
+            self.next_wrap.pack_forget()
 
         if not cards:
-            self.current_card = None
-            self.draw_queue = []
-            for w in self.options_frame.winfo_children():
-                w.destroy()
-            self.option_buttons = []
-            if self.test_input_frame:
-                self.test_input_frame.pack_forget()
+            self._pause_timer()
+            self.card, self.queue = None, []
+            if self.input_fr:
+                self.input_fr.pack_forget()
             self.card_box.config(bg=PANEL, highlightbackground=BORDER)
-            self.card_top_bar.config(bg=PANEL)
+            self.card_top.config(bg=PANEL)
             self.badge_lbl.config(bg=SURFACE, fg=MUTED, text="PRÁZDNÝ BALÍČEK")
-            self.progress_lbl.config(bg=PANEL, text="")
-            self.word_lbl.config(bg=PANEL, fg=TEXT, text="Přidej karty přes tlačítko Editace karet u balíčku.")
+            self.prog_lbl.config(bg=PANEL, text="")
+            self.word_lbl.config(bg=PANEL, fg=TEXT, text="Přidej karty přes Editace karet.")
             self.sub_lbl.config(bg=PANEL, text="")
             return
 
-        valid_queue = [c for c in self.draw_queue if c in cards]
-        if not valid_queue:
-            self._refill_queue(cards)
-            valid_queue = self.draw_queue
+        valid = [c for c in self.queue if c in cards]
+        if not valid and (self.good + self.bad) >= max(1, self.total_round):
+            return self._show_summary()
+        if not valid:
+            self._build_queue(cards)
+            valid = self.queue
 
-        self.current_card = valid_queue.pop()
-        self.draw_queue = valid_queue
-        remaining_in_round = len(self.draw_queue) + 1
+        if self.ans_entry:
+            self.ans_entry.config(state="normal")
+            self._set_ph_val(self.ans_entry, "")
+        if self.hint_btn:
+            self.hint_btn.config(state="normal", fg=AMBER)
 
-        subj_color = self._get_subject_color(self.current_subject)
-        self.card_box.config(bg=PANEL, highlightbackground=subj_color)
-        self.card_top_bar.config(bg=PANEL)
-        self.badge_lbl.config(bg=SURFACE, fg=subj_color, text="OTÁZKA")
-        self.progress_lbl.config(bg=PANEL, fg=MUTED, text=f"Zbývá v kole: {{remaining_in_round}} / {{len(cards)}}")
-        self.word_lbl.config(bg=PANEL, fg=TEXT, text=self.current_card["q"])
-        self.sub_lbl.config(bg=PANEL, text="")
+        self.card = valid.pop()
+        self.queue = valid
+        rem = len(self.queue) + 1
+        tot = max(rem, self.total_round or rem)
 
-        if self.current_mode == "quiz":
-            self._build_options_for_card(self.current_card, cards)
-        elif self.current_mode == "test" and self.answer_entry:
-            self.answer_entry.focus_set()
+        prompt, ans = self._qa(self.card)
+        col = self._color(self.subj)
+        self.card_box.config(bg=PANEL, highlightbackground=col)
+        self.card_top.config(bg=PANEL)
+        self.badge_lbl.config(bg=SURFACE, fg=col, text="ZADÁNÍ (A → Q)" if self.reverse_dir else "OTÁZKA (Q → A)")
+        self.prog_lbl.config(bg=PANEL, fg=MUTED, text=f"Karta {tot - rem + 1} / {tot}")
+        self.word_lbl.config(bg=PANEL, fg=TEXT, text=prompt)
+        self.sub_lbl.config(bg=PANEL, fg=MUTED, text="")
+
+        for w in self.opts_fr.winfo_children():
+            w.destroy()
+        self.opt_btns = []
+
+        if self.mode == "quiz":
+            seen, distractors = {_norm(ans)}, []
+            others = [c for c in cards if c is not self.card]
+            random.shuffle(others)
+            for c in others:
+                _, cand = self._qa(c)
+                if _norm(cand) not in seen:
+                    seen.add(_norm(cand))
+                    distractors.append(cand)
+                if len(distractors) >= min(3, len(cards)) - 1:
+                    break
+            choices = [ans] + distractors
+            random.shuffle(choices)
+            for idx, txt in enumerate(choices):
+                w = self._btn(self.opts_fr, f"[{idx + 1}]   {txt}", None, PANEL, TEXT, PANEL_HOVER, 11, 16, 10, col)
+                w.button.config(command=lambda ch=txt, wr=w: self._choose_opt(ch, wr))
+                w.pack(fill="x", pady=4)
+                self.opt_btns.append(w)
+        elif self.mode == "test" and self.ans_entry:
+            self.ans_entry.focus_set()
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    FlashcardsApp(root)
-    root.mainloop()
-'''
-
-
-def install_app():
     root = tk.Tk()
     root.withdraw()
-
-    messagebox.showinfo(
-        INSTALL_DIR_NAME,
-        f"Vyber složku, kam se nainstaluje aplikace '{INSTALL_DIR_NAME}'.",
-        parent=root,
-    )
-
-    selected = filedialog.askdirectory(
-        title=f"Vyber cílovou složku pro instalaci ({INSTALL_DIR_NAME})",
-        initialdir=str(Path.home() / "Documents"),
-        parent=root,
-    )
-
-    if not selected:
-        messagebox.showinfo(INSTALL_DIR_NAME, "Instalace byla zrušena.", parent=root)
+    if "--run" not in sys.argv:
+        _setup_folder()
         root.destroy()
-        return
-
-    parent_dir = Path(selected).resolve()
-    install_dir = parent_dir if parent_dir.name == INSTALL_DIR_NAME else parent_dir / INSTALL_DIR_NAME
-    install_dir.mkdir(parents=True, exist_ok=True)
-
-    app_script_path = install_dir / APP_SCRIPT_NAME
-    app_script_path.write_text(_build_installed_app_code(), encoding="utf-8")
-
-    data_file_path = install_dir / DATA_FILE_NAME
-    if not data_file_path.exists():
-        data_file_path.write_text(
-            json.dumps(
-                {
-                    subj: {deck: [dict(card) for card in cards] for deck, cards in decks.items()}
-                    for subj, decks in DEFAULT_SUBJECTS.items()
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-
-    _write_uninstaller(install_dir)
-
-    want_shortcut = messagebox.askyesno(
-        INSTALL_DIR_NAME,
-        f"Aplikace se nainstaluje do:\n{install_dir}\n\n"
-        f"Chceš vytvořit zástupce '{INSTALL_DIR_NAME}' na ploše?",
-        parent=root,
-    )
-
-    python_exe = _get_python_launcher()
-    shortcut_status = ""
-    if want_shortcut:
-        ok, err = _create_desktop_shortcut(python_exe, app_script_path, install_dir)
-        if ok:
-            shortcut_status = f"\nZástupce '{INSTALL_DIR_NAME}' byl vytvořen na ploše."
-        else:
-            shortcut_status = f"\nZástupce se nepodařilo vytvořit ({err or 'chyba'})."
-
-    messagebox.showinfo(
-        INSTALL_DIR_NAME,
-        f"Instalace dokončena:\n{install_dir}{shortcut_status}\n\n"
-        f"Pro snadné odinstalování stačí zavřít aplikaci a spustit:\n{install_dir / UNINSTALL_BAT_NAME}",
-        parent=root,
-    )
-    root.destroy()
-
-
-if __name__ == "__main__":
-    install_app()
+        sys.exit(0)
+    data = _resolve_data()
+    root.deiconify()
+    FlashcardsApp(root, data)
+    root.mainloop()
