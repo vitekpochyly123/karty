@@ -1,0 +1,62 @@
+{
+  "Chemie": {
+    "Prvky": [
+      {
+        "q": "Na",
+        "a": "sodík"
+      },
+      {
+        "q": "Au",
+        "a": "zlato"
+      },
+      {
+        "q": "Fe",
+        "a": "železo"
+      },
+      {
+        "q": "Cu",
+        "a": "měď"
+      }
+    ],
+    "Kyseliny": [
+      {
+        "q": "HCl",
+        "a": "kyselina chlorovodíková"
+      },
+      {
+        "q": "H2SO4",
+        "a": "kyselina sírová"
+      }
+    ]
+  },
+  "Angličtina": {
+    "Slovesa": [
+      {
+        "q": "to postpone",
+        "a": "odložit"
+      },
+      {
+        "q": "to accomplish",
+        "a": "dokázat, splnit"
+      },
+      {
+        "q": "to require",
+        "a": "vyžadovat"
+      },
+      {
+        "q": "to avoid",
+        "a": "vyhnout se"
+      }
+    ],
+    "Přídavná jména": [
+      {
+        "q": "reliable",
+        "a": "spolehlivý"
+      },
+      {
+        "q": "crucial",
+        "a": "klíčový"
+      }
+    ]
+  }
+}
